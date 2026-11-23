@@ -494,8 +494,6 @@ pub struct GRecovery {
 
     bytes_in_flight: BytesInFlight,
 
-    bytes_sent: usize,
-
     pub bytes_lost: u64,
 
     max_datagram_size: usize,
@@ -558,7 +556,6 @@ impl GRecovery {
 
             loss_thresh: LossThreshold::new(recovery_config),
             bytes_in_flight: Default::default(),
-            bytes_sent: 0,
             bytes_lost: 0,
 
             max_datagram_size: recovery_config.max_send_udp_payload_size,
@@ -817,8 +814,6 @@ impl RecoveryOps for GRecovery {
             epoch.pkts_in_flight += 1;
             self.set_loss_detection_timer(handshake_status, time_sent);
         }
-
-        self.bytes_sent += sent_bytes;
 
         trace!("{trace_id} {self:?}");
     }
@@ -1157,7 +1152,6 @@ impl RecoveryOps for GRecovery {
         self.pacer.on_app_limited(self.bytes_in_flight.get())
     }
 
-    #[cfg(test)]
     fn sent_packets_len(&self, epoch: packet::Epoch) -> usize {
         self.epochs[epoch].sent_packets.len()
     }

@@ -68,6 +68,8 @@ use datagram_socket::DatagramSocketSendExt;
 use datagram_socket::MaybeConnectedSocket;
 use datagram_socket::QuicAuditStats;
 use foundations::telemetry::log;
+use foundations::telemetry::metrics::Gauge;
+use foundations::telemetry::metrics::GaugeGuard;
 use quiche::ConnectionId;
 use quiche::Error as QuicheError;
 use quiche::SendInfo;
@@ -307,6 +309,7 @@ pub(crate) struct IoWorkerParams<Tx, M> {
     pub(crate) init_rx_time: Option<SystemTime>,
     pub(crate) metrics: M,
     pub(crate) handshake_info: HandshakeInfo,
+    pub(crate) active_conn_guard: GaugeGuard<Gauge>,
 }
 
 fn notify_path_events(
@@ -347,6 +350,9 @@ pub(crate) struct IoWorker<Tx, M, S> {
     handshake_info: HandshakeInfo,
     conn_stage: S,
     bw_estimator: BandwidthReporter,
+    /// Decrements the connections-in-memory gauge when the worker or its future
+    /// is dropped.
+    active_conn_guard: GaugeGuard<Gauge>,
 }
 
 async fn recv_client_migration(
@@ -411,6 +417,7 @@ where
             init_rx_time: params.init_rx_time,
             metrics: params.metrics,
             handshake_info: params.handshake_info,
+            active_conn_guard: params.active_conn_guard,
             conn_stage,
             bw_estimator,
         }
@@ -1534,6 +1541,7 @@ impl<Tx, M, S> From<IoWorker<Tx, M, S>> for IoWorkerParams<Tx, M> {
             init_rx_time: value.init_rx_time,
             metrics: value.metrics,
             handshake_info: value.handshake_info,
+            active_conn_guard: value.active_conn_guard,
         }
     }
 }
@@ -1679,8 +1687,6 @@ where
         for cid in qconn.source_ids().cloned() {
             self.unmap_cid(cid.into_owned());
         }
-
-        self.metrics.connections_in_memory().dec();
     }
 }
 
@@ -1805,6 +1811,9 @@ mod tests {
             socket: MaybeConnectedSocket::new(NoopDatagramSender),
             shutdown_tx,
             handshake_info: HandshakeInfo::new(Instant::now(), None),
+            active_conn_guard: GaugeGuard::new(
+                DefaultMetrics.connections_in_memory(),
+            ),
             cfg: WriterConfig {
                 pending_cid: None,
                 peer_addr,

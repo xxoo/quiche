@@ -41,6 +41,7 @@ use foundations::telemetry::log;
 use quiche::ConnectionId;
 use quiche::Header;
 use tokio::sync::oneshot;
+use tokio_util::task::AbortOnDropHandle;
 use tokio_util::time::delay_queue::Key;
 use tokio_util::time::DelayQueue;
 
@@ -65,6 +66,9 @@ pub(crate) struct ClientConnector<Tx> {
     allow_early_data_fallback: bool,
     terminal_tx: Option<oneshot::Sender<Box<QuicheConnection>>>,
     handshake_info: HandshakeInfo,
+    /// Each flight waits for the previous send task. Dropping the connector
+    /// aborts unfinished sends, including the tasks they are waiting on.
+    send_task: Option<AbortOnDropHandle<()>>,
 }
 
 /// State the connecting connection is in.
@@ -129,6 +133,7 @@ where
             allow_early_data_fallback,
             terminal_tx: Some(terminal_tx),
             handshake_info: HandshakeInfo::new(Instant::now(), handshake_timeout),
+            send_task: None,
         }
     }
 
@@ -241,6 +246,7 @@ where
             &self.socket_tx,
             conn.source_id().into_owned(),
             packets,
+            &mut self.send_task,
         );
 
         // Use the original handshake deadline even when discarded packets,
@@ -421,18 +427,155 @@ fn drain_conn_send(
 fn spawn_packet_send<Tx: DatagramSocketSend + Send + Sync + 'static>(
     socket_tx: &MaybeConnectedSocket<Arc<Tx>>, scid: ConnectionId<'static>,
     packets: Vec<(Vec<u8>, SocketAddr)>,
+    prev_send_task: &mut Option<AbortOnDropHandle<()>>,
 ) {
-    if packets.is_empty() {
-        return;
+    if !packets.is_empty() {
+        let socket = socket_tx.clone();
+        let prev = prev_send_task.take();
+        *prev_send_task = Some(AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                if let Some(prev) = prev {
+                    let _ = prev.await;
+                }
+                for (buf, to) in packets {
+                    if let Err(error) = socket.send_to(&buf, to).await {
+                        log::error!("error sending client Initial packets to peer"; "scid" => ?scid, "peer_addr" => to, "error" => error.to_string());
+                    }
+                }
+            },
+        )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::future::poll_fn;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::task::Waker;
+    use std::time::Duration;
+
+    /// A socket that isn't writable until the test says so and, like
+    /// `tokio::net::UdpSocket::poll_send`, only wakes the most recent caller.
+    #[derive(Default)]
+    struct LatestWakerSocket(Mutex<SocketState>);
+
+    #[derive(Default)]
+    struct SocketState {
+        writable: bool,
+        waker: Option<Waker>,
+        sent: usize,
     }
 
-    let socket_clone = socket_tx.clone();
-
-    tokio::spawn(async move {
-        for (buf, to) in packets {
-            let _ = socket_clone.send_to(&buf, to).await.inspect_err(|error| {
-                log::error!("error sending client handshake packets to peer"; "scid" => ?scid, "peer_addr" => to, "error" => error.to_string());
-            });
+    impl DatagramSocketSend for LatestWakerSocket {
+        fn poll_send(
+            &self, cx: &mut Context, buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            if !state.writable {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.sent += 1;
+            Poll::Ready(Ok(buf.len()))
         }
-    });
+
+        fn poll_send_to(
+            &self, cx: &mut Context, buf: &[u8], _addr: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            self.poll_send(cx, buf)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sends_every_initial_when_socket_wakes_only_latest_sender() {
+        // A long ALPN list makes the ClientHello span more than one Initial.
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        let alpn: Vec<Vec<u8>> = (0..10u8).map(|i| vec![b'a' + i; 200]).collect();
+        let alpn: Vec<&[u8]> = alpn.iter().map(Vec::as_slice).collect();
+        config.set_application_protos(&alpn).unwrap();
+        config.set_initial_rtt(Duration::from_millis(1));
+        let conn = quiche::connect_with_buffer_factory(
+            Some("test.com"),
+            &ConnectionId::from_ref(&[0xba; 16]),
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            &mut config,
+        )
+        .unwrap();
+
+        let socket = Arc::new(LatestWakerSocket::default());
+        let (terminal_tx, _terminal_rx) = oneshot::channel();
+        let mut connector = ClientConnector::new(
+            Arc::clone(&socket),
+            Box::new(conn),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            terminal_tx,
+        );
+        poll_fn(|cx| Poll::Ready(connector.update(cx)))
+            .await
+            .unwrap();
+        assert!(
+            pending_conn(&connector).stats().sent > 1,
+            "ClientHello fit in one Initial"
+        );
+
+        // The PTO fires while the first flight is still waiting, so a
+        // retransmission is queued behind it.
+        fire_pto(&mut connector).await;
+        let waker = {
+            let mut state = socket.0.lock().unwrap();
+            state.writable = true;
+            state.waker.take().expect("no sender waiting on the socket")
+        };
+        waker.wake();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            socket.0.lock().unwrap().sent,
+            pending_conn(&connector).stats().sent,
+            "a send task never finished"
+        );
+
+        // Dropping the connector aborts a send that is still waiting.
+        socket.0.lock().unwrap().writable = false;
+        fire_pto(&mut connector).await;
+        drop(connector);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            Arc::strong_count(&socket),
+            1,
+            "a send task outlived the connector"
+        );
+    }
+
+    fn pending_conn(
+        connector: &ClientConnector<LatestWakerSocket>,
+    ) -> &QuicheConnection {
+        match &connector.connection {
+            ConnectionState::Pending(pending) => &pending.conn,
+            _ => panic!("connection isn't pending"),
+        }
+    }
+
+    /// Runs the connector's timeout, checks that it queued a retransmission
+    /// and lets the send task reach the socket.
+    async fn fire_pto(connector: &mut ClientConnector<LatestWakerSocket>) {
+        // quiche's loss timer reads the real clock, which pausing doesn't stop.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = pending_conn(connector).stats().sent;
+        let scid = pending_conn(connector).source_id().into_owned();
+        connector.on_timeout(scid).unwrap();
+        assert!(
+            pending_conn(connector).stats().sent > before,
+            "PTO didn't queue a retransmission"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }

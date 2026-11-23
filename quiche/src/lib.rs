@@ -395,6 +395,8 @@ use debug_panic::debug_panic;
 
 use std::net::SocketAddr;
 
+use std::num::NonZeroUsize;
+
 use std::str::FromStr;
 
 use std::sync::Arc;
@@ -497,6 +499,11 @@ const MAX_PROBING_TIMEOUTS: usize = 3;
 
 // The default initial congestion window size in terms of packet count.
 const DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 10;
+
+/// The default number of sent packets that can be tracked for loss detection
+/// before the connection is closed.
+pub const DEFAULT_MAX_OUTSTANDING_SENT_PACKETS: NonZeroUsize =
+    NonZeroUsize::new(22_000).unwrap();
 
 // The maximum data offset that can be stored in a crypto stream.
 const MAX_CRYPTO_STREAM_OFFSET: u64 = 1 << 16;
@@ -619,6 +626,8 @@ pub struct Config {
     track_unknown_transport_params: Option<usize>,
 
     initial_rtt: Duration,
+
+    max_outstanding_sent_packets: Option<NonZeroUsize>,
 }
 
 // See https://quicwg.org/base-drafts/rfc9000.html#section-15
@@ -717,6 +726,10 @@ impl Config {
 
             track_unknown_transport_params: None,
             initial_rtt: DEFAULT_INITIAL_RTT,
+
+            max_outstanding_sent_packets: Some(
+                DEFAULT_MAX_OUTSTANDING_SENT_PACKETS,
+            ),
         })
     }
 
@@ -970,6 +983,23 @@ impl Config {
         self.initial_rtt = v;
     }
 
+    /// Sets the number of sent packets that can be tracked for loss detection
+    /// before the connection is closed.
+    ///
+    /// This limits the memory used to track sent packets. Packets that only
+    /// carry ACK frames are counted too. The limit should be larger than the
+    /// expected maximum congestion window, in packets, otherwise connections
+    /// that make progress can be closed.
+    ///
+    /// The connection is closed with a `PROTOCOL_VIOLATION` transport error.
+    ///
+    /// `None` disables this limit. The default value is `22,000`.
+    pub fn set_max_outstanding_sent_packets(
+        &mut self, max_packets: Option<NonZeroUsize>,
+    ) {
+        self.max_outstanding_sent_packets = max_packets;
+    }
+
     /// Sets the `max_idle_timeout` transport parameter, in milliseconds.
     ///
     /// The default value is infinite, that is, no timeout is used.
@@ -1079,7 +1109,8 @@ impl Config {
     /// has been read by the application (up to the `fin` offset) or the
     /// stream's read direction has been shutdown, and all outgoing data has
     /// been acked by the peer (up to the `fin` offset) or the stream's write
-    /// direction has been shutdown.
+    /// direction has been shutdown and the resulting `RESET_STREAM` frame has
+    /// been acked by the peer.
     ///
     /// The default value is `0`.
     pub fn set_initial_max_streams_bidi(&mut self, v: u64) {
@@ -1710,6 +1741,10 @@ where
 
     /// The anti-amplification limit factor.
     max_amplification_factor: usize,
+
+    /// The number of tracked sent packets after which the connection is
+    /// closed.
+    max_outstanding_sent_packets: Option<NonZeroUsize>,
 }
 
 /// Creates a new server-side connection.
@@ -2347,6 +2382,8 @@ impl<F: BufFactory> Connection<F> {
             streams_blocked_uni_state: Default::default(),
 
             max_amplification_factor: config.max_amplification_factor,
+
+            max_outstanding_sent_packets: config.max_outstanding_sent_packets,
         };
         if let Some(retry_cids) = retry_cids {
             conn.local_transport_params
@@ -2844,6 +2881,26 @@ impl<F: BufFactory> Connection<F> {
             ex_data.is_server,
             ssl,
         )
+    }
+
+    /// Sets the number of sent packets that can be tracked for loss detection
+    /// before the connection is closed.
+    ///
+    /// This function can only be called inside one of BoringSSL's handshake
+    /// callbacks, before any packet has been sent. Calling this function any
+    /// other time will have no effect.
+    ///
+    /// See [`Config::set_max_outstanding_sent_packets()`].
+    #[cfg(feature = "boringssl-boring-crate")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "boringssl-boring-crate")))]
+    pub fn set_max_outstanding_sent_packets_in_handshake(
+        ssl: &mut boring::ssl::SslRef, max_packets: Option<NonZeroUsize>,
+    ) -> Result<()> {
+        let ex_data = tls::ExData::from_ssl_ref(ssl).ok_or(Error::TlsFail)?;
+
+        ex_data.max_outstanding_sent_packets = max_packets;
+
+        Ok(())
     }
 
     /// Sets the `initial_max_streams_bidi` transport parameter.
@@ -3878,6 +3935,10 @@ impl<F: BufFactory> Connection<F> {
                     },
 
                     frame::Frame::ResetStream { stream_id, .. } => {
+                        if let Some(stream) = self.streams.get_mut(stream_id) {
+                            stream.send.ack_reset_stream();
+                        }
+                        self.streams.remove_reset(stream_id);
                         self.streams.try_collect(stream_id);
                     },
 
@@ -4318,16 +4379,6 @@ impl<F: BufFactory> Connection<F> {
             return Err(Error::Done);
         }
 
-        let has_loss_probe = {
-            let send_path = self.paths.get(send_pid)?;
-
-            packet::Epoch::epochs(
-                packet::Epoch::Initial..=packet::Epoch::Application,
-            )
-            .iter()
-            .any(|&epoch| send_path.recovery.loss_probes(epoch) > 0)
-        };
-
         if self.local_error.is_none() {
             for &epoch in packet::Epoch::epochs(
                 packet::Epoch::Initial..=packet::Epoch::Application,
@@ -4356,9 +4407,16 @@ impl<F: BufFactory> Connection<F> {
 
         let pkt_type = self.write_pkt_type(send_pid)?;
         let epoch = pkt_type.to_epoch()?;
-        let bypass_cwnd = self.paths.get(send_pid)?.recovery.loss_probes(epoch) >
-            0 ||
-            (self.local_error.is_some() && has_loss_probe);
+        let send_path = self.paths.get(send_pid)?;
+
+        // A closing connection sends a single packet with a CONNECTION_CLOSE
+        // frame before draining, which must not be delayed when the congestion
+        // window is full of unacknowledged packets.
+        let sends_close = self.local_error.is_some() &&
+            (send_path.active() || self.paths.len() == 1);
+
+        let bypass_cwnd =
+            send_path.recovery.loss_probes(epoch) > 0 || sends_close;
 
         self.send_single_for_type(
             out,
@@ -4433,13 +4491,8 @@ impl<F: BufFactory> Connection<F> {
                     } => {
                         let stream = match self.streams.get_mut(stream_id) {
                             // Only retransmit data if the stream is not closed
-                            // or stopped.
-                            Some(v)
-                                if !v
-                                    .send
-                                    .peer_stop_sending_state()
-                                    .is_stopped() =>
-                                v,
+                            // or reset.
+                            Some(v) if !v.send.is_reset() => v,
 
                             // Data on a closed stream will not be retransmitted
                             // or acked after it is declared lost, so just drop
@@ -4470,20 +4523,17 @@ impl<F: BufFactory> Connection<F> {
 
                         let was_flushable = stream.is_flushable();
 
-                        let empty_fin = length == 0 && fin;
-
                         let retransmitted =
                             stream.send.retransmit(offset, length);
+
+                        if fin {
+                            stream.send.retransmit_fin();
+                        }
 
                         // If the stream is now flushable push it to the
                         // flushable queue, but only if it wasn't already
                         // queued.
-                        //
-                        // Consider the stream flushable also when we are
-                        // sending a zero-length frame that has the fin flag
-                        // set.
-                        if (stream.is_flushable() || empty_fin) && !was_flushable
-                        {
+                        if stream.is_flushable() && !was_flushable {
                             let priority_key = Arc::clone(&stream.priority_key);
                             self.streams.insert_flushable(&priority_key);
                         }
@@ -5492,14 +5542,9 @@ impl<F: BufFactory> Connection<F> {
             while let Some(priority_key) = self.streams.peek_flushable() {
                 let stream_id = priority_key.id;
                 let stream = match self.streams.get_mut(stream_id) {
-                    // Avoid sending frames for streams that were already
-                    // stopped.
-                    //
-                    // This might happen if stream data was buffered but not yet
-                    // flushed on the wire when a STOP_SENDING frame is
-                    // received.
-                    Some(v) if !v.send.peer_stop_sending_state().is_stopped() =>
-                        v,
+                    // A reset can abandon queued data or FINs while the stream
+                    // remains alive waiting for the reset to be acknowledged.
+                    Some(stream) if !stream.send.is_reset() => stream,
                     _ => {
                         self.streams.remove_flushable(&priority_key);
                         continue;
@@ -5896,6 +5941,40 @@ impl<F: BufFactory> Connection<F> {
 
         if tracked_ack_eliciting {
             path.recovery.track_ack_eliciting_packet(pkt_num, epoch);
+        }
+
+        // Bound recovery metadata when sent packet records accumulate.
+        if self.local_error.is_none() {
+            if let Some(max_outstanding_sent_packets) =
+                self.max_outstanding_sent_packets
+            {
+                let tracked_sent_packets: usize = self
+                    .paths
+                    .iter()
+                    .flat_map(|(_, p)| {
+                        packet::Epoch::epochs(
+                            packet::Epoch::Initial..=packet::Epoch::Application,
+                        )
+                        .iter()
+                        .map(|&e| p.recovery.sent_packets_len(e))
+                    })
+                    .sum();
+
+                if tracked_sent_packets > max_outstanding_sent_packets.get() {
+                    trace!(
+                        "{} too many outstanding sent packets: {}",
+                        self.trace_id,
+                        tracked_sent_packets
+                    );
+
+                    self.close(
+                        false,
+                        WireErrorCode::ProtocolViolation as u64,
+                        b"too many outstanding sent packets",
+                    )
+                    .ok();
+                }
+            }
         }
 
         Ok(())
@@ -6426,8 +6505,6 @@ impl<F: BufFactory> Connection<F> {
 
         let writable = stream.is_writable();
 
-        let empty_fin = len == 0 && fin;
-
         if sent < cap {
             let max_off = stream.send.max_off();
 
@@ -6442,10 +6519,7 @@ impl<F: BufFactory> Connection<F> {
 
         // If the stream is now flushable push it to the flushable queue, but
         // only if it wasn't already queued.
-        //
-        // Consider the stream flushable also when we are sending a zero-length
-        // frame that has the fin flag set.
-        if (flushable || empty_fin) && !was_flushable {
+        if flushable && !was_flushable {
             self.streams.insert_flushable(&priority_key);
         }
 
@@ -6557,7 +6631,8 @@ impl<F: BufFactory> Connection<F> {
     /// data in the stream's send buffer is dropped, and no additional data is
     /// added to it. Data passed to [`stream_send()`] after calling this method
     /// will be ignored. In addition, a `RESET_STREAM` frame will be sent to the
-    /// peer to signal the reset.
+    /// peer to signal the reset, unless all outgoing data has already been
+    /// acked by the peer (up to the `fin` offset).
     ///
     /// Locally-initiated unidirectional streams can only be closed in the
     /// [`Shutdown::Write`] direction. Remotely-initiated unidirectional streams
@@ -6659,11 +6734,16 @@ impl<F: BufFactory> Connection<F> {
 
                 self.streams.insert_reset(stream_id, err, final_size);
 
-                // Once shutdown, the stream is guaranteed to be non-writable.
+                // Once shutdown, the stream is guaranteed to be non-writable
+                // and has nothing left to flush. A stale flushable entry could
+                // make send() return Done while DATAGRAMs are still queued.
                 self.streams.remove_writable(&priority_key);
+                self.streams.remove_flushable(&priority_key);
 
                 self.reset_stream_local_count =
                     self.reset_stream_local_count.saturating_add(1);
+
+                self.streams.try_collect(stream_id);
             },
         }
 
@@ -8531,22 +8611,23 @@ impl<F: BufFactory> Connection<F> {
             .update_peer_max_streams_uni(peer_params.initial_max_streams_uni);
 
         let max_ack_delay = Duration::from_millis(peer_params.max_ack_delay);
+        let max_udp_payload_size =
+            usize::try_from(peer_params.max_udp_payload_size)
+                .unwrap_or(usize::MAX);
 
         self.recovery_config.max_ack_delay = max_ack_delay;
+        self.recovery_config
+            .update_max_send_udp_payload_size(max_udp_payload_size);
 
         let active_path = self.paths.get_active_mut()?;
 
         active_path.recovery.update_max_ack_delay(max_ack_delay);
 
-        let peer_max_udp_payload_size = peer_params
-            .max_udp_payload_size
-            .try_into()
-            .unwrap_or(usize::MAX);
         for (_, path) in self.paths.iter_mut() {
             if let Some(pmtud) = path.pmtud.as_mut() {
                 // Bound the discovery state itself: send() and probe ACKs
                 // subsequently replace the recovery datagram limit.
-                pmtud.limit_maximum_supported_mtu(peer_max_udp_payload_size);
+                pmtud.limit_maximum_supported_mtu(max_udp_payload_size);
                 let size = if pmtud.should_probe() {
                     pmtud.get_probe_size()
                 } else {
@@ -8554,8 +8635,7 @@ impl<F: BufFactory> Connection<F> {
                 };
                 path.recovery.pmtud_update_max_datagram_size(size);
             } else {
-                path.recovery
-                    .update_max_datagram_size(peer_max_udp_payload_size);
+                path.recovery.update_max_datagram_size(max_udp_payload_size);
             }
         }
 
@@ -8591,6 +8671,8 @@ impl<F: BufFactory> Connection<F> {
 
             tx_cap_factor: self.tx_cap_factor,
 
+            max_outstanding_sent_packets: self.max_outstanding_sent_packets,
+
             pmtud: None,
 
             is_server: self.is_server,
@@ -8617,6 +8699,18 @@ impl<F: BufFactory> Connection<F> {
             .unwrap_or(false)
         {
             if ex_data.recovery_config != self.recovery_config {
+                // If we received peer transport parameters already, respect the
+                // peer's `max_udp_payload_size`.
+                if self.parsed_peer_transport_params {
+                    let max_udp_payload_size = usize::try_from(
+                        self.peer_transport_params.max_udp_payload_size,
+                    )
+                    .unwrap_or(usize::MAX);
+                    ex_data
+                        .recovery_config
+                        .update_max_send_udp_payload_size(max_udp_payload_size);
+                }
+
                 if let Ok(path) = self.paths.get_active_mut() {
                     self.recovery_config = ex_data.recovery_config;
                     path.reinit_recovery(&self.recovery_config);
@@ -8626,6 +8720,9 @@ impl<F: BufFactory> Connection<F> {
             if ex_data.tx_cap_factor != self.tx_cap_factor {
                 self.tx_cap_factor = ex_data.tx_cap_factor;
             }
+
+            self.max_outstanding_sent_packets =
+                ex_data.max_outstanding_sent_packets;
 
             if let Some((discover, max_probes)) = ex_data.pmtud {
                 self.paths.set_discover_pmtu_on_existing_paths(
@@ -9121,6 +9218,11 @@ impl<F: BufFactory> Connection<F> {
                     self.streams.insert_reset(stream_id, error_code, final_size);
 
                     self.streams.insert_stopped_writable(&priority_key);
+
+                    // A stopped stream has nothing left to flush. A stale
+                    // flushable entry could make send() return Done while
+                    // DATAGRAMs are still queued.
+                    self.streams.remove_flushable(&priority_key);
 
                     self.stopped_stream_remote_count =
                         self.stopped_stream_remote_count.saturating_add(1);
@@ -9739,8 +9841,9 @@ impl<F: BufFactory> Connection<F> {
         &self, from: Option<SocketAddr>, to: Option<SocketAddr>,
     ) -> Result<usize> {
         // A probing packet must be sent, but only if the connection is fully
-        // established.
-        if self.is_established() {
+        // established. A closing connection only sends the CONNECTION_CLOSE
+        // frame, on the active path.
+        if self.is_established() && self.local_error.is_none() {
             let mut probing = self
                 .paths
                 .iter()

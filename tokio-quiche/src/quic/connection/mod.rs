@@ -42,6 +42,7 @@ use datagram_socket::QuicAuditStats;
 use datagram_socket::ShutdownConnection;
 use datagram_socket::SocketStats;
 use foundations::telemetry::log;
+use foundations::telemetry::metrics::GaugeGuard;
 use futures::Future;
 use quiche::ConnectionId;
 use std::fmt;
@@ -469,6 +470,11 @@ where
         self.endpoint_state.peer_addr()
     }
 
+    /// The QUIC source connection ID used by this connection.
+    pub fn scid(&self) -> ConnectionId<'_> {
+        self.params.quiche_conn.source_id()
+    }
+
     /// Takes the frozen server Initial classification exactly once.
     ///
     /// Client connections and connections created with the raw wrapper return
@@ -553,7 +559,8 @@ where
         QuicConnection,
         impl Future<Output = io::Result<Running<Arc<Tx>, M, A>>> + Send + 'static,
     ) {
-        self.params.metrics.connections_in_memory().inc();
+        let active_conn_guard =
+            GaugeGuard::new(self.params.metrics.connections_in_memory());
 
         let conn = QuicConnection {
             endpoint_state: self.endpoint_state.clone(),
@@ -587,6 +594,7 @@ where
             init_rx_time: self.params.init_rx_time,
             metrics: self.params.metrics.clone(),
             handshake_info: self.params.handshake_info,
+            active_conn_guard,
         };
 
         let handshake_fut = async move {
