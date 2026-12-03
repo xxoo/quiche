@@ -91,6 +91,22 @@ impl Pmtud {
         }
     }
 
+    pub(crate) fn settings(&self) -> (usize, u8) {
+        (self.maximum_supported_mtu, self.max_probes)
+    }
+
+    // A loss batch larger on average than the QUIC minimum warrants a probe.
+    // Keep the working MTU until the probe itself exhausts its retries.
+    pub(crate) fn confirm_after_loss(&mut self, packets: usize, bytes: usize) {
+        let Some(size) = self.pmtu else { return };
+        if size > MIN_PLPMTU && packets > 0 &&
+            bytes > packets.saturating_mul(MIN_PLPMTU)
+        {
+            self.set_probe_size(size);
+            self.pmtu = None;
+        }
+    }
+
     /// Indicates whether probing should continue on the connection.
     ///
     /// Checks there are no probes in flight, that a PMTU has not been
@@ -285,6 +301,24 @@ mod tests {
         assert_eq!(pmtud.get_current_mtu(), 1200);
         assert_eq!(pmtud.get_probe_size(), 1350);
         assert!(pmtud.should_probe());
+    }
+
+    #[test]
+    fn data_loss_checks_the_path_before_lowering_its_working_size() {
+        let mut p = Pmtud::new(1452, 2);
+        p.successful_probe(1452);
+        p.confirm_after_loss(1, 200);
+        assert!(!p.should_probe());
+        p.confirm_after_loss(2, 2904);
+        assert!(p.should_probe());
+        assert_eq!(p.get_current_mtu(), 1452);
+        p.successful_probe(1452);
+        assert_eq!(p.get_pmtu(), Some(1452));
+        p.confirm_after_loss(1, 1452);
+        p.failed_probe(1452);
+        assert_eq!(p.get_current_mtu(), 1452);
+        p.failed_probe(1452);
+        assert_eq!(p.get_current_mtu(), MIN_PLPMTU);
     }
 
     #[test]

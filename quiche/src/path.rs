@@ -505,6 +505,10 @@ impl Path {
             now,
             trace_id,
         );
+        if let Some(pmtud) = self.pmtud.as_mut() {
+            pmtud.confirm_after_loss(outcome.lost_packets, outcome.lost_bytes);
+        }
+
 
         let mut lost_probe_time = None;
         self.in_flight_challenges.retain(|(_, _, sent_time)| {
@@ -648,6 +652,9 @@ pub struct PathMap {
     /// that is used by `addrs_to_paths` and `ConnectionEntry`.
     paths: Slab<Path>,
 
+    /// Discovery settings inherited by newly created paths.
+    pmtud_settings: Option<(usize, u8)>,
+
     /// The maximum number of concurrent paths allowed.
     max_concurrent_paths: usize,
 
@@ -678,11 +685,13 @@ impl PathMap {
         // As it is the first path, it is active by default.
         initial_path.active = true;
 
+        let pmtud_settings = initial_path.pmtud.as_ref().map(|p| p.settings());
         let active_path_id = paths.insert(initial_path);
         addrs_to_paths.insert((local_addr, peer_addr), active_path_id);
 
         Self {
             paths,
+            pmtud_settings,
             max_concurrent_paths,
             addrs_to_paths,
             events: VecDeque::new(),
@@ -822,8 +831,12 @@ impl PathMap {
     /// it returns [`Done`].
     ///
     /// [`Done`]: enum.Error.html#variant.Done
-    pub fn insert_path(&mut self, path: Path, is_server: bool) -> Result<usize> {
+    pub fn insert_path(&mut self, mut path: Path, is_server: bool) -> Result<usize> {
         self.make_room_for_new_path()?;
+        path.pmtud = self.pmtud_settings.map(|(limit, probes)| {
+            let limit = limit.min(path.recovery.max_datagram_size());
+            pmtud::Pmtud::new(limit, probes)
+        });
 
         let local_addr = path.local_addr;
         let peer_addr = path.peer_addr;
@@ -949,6 +962,8 @@ impl PathMap {
         &mut self, discover: bool, max_send_udp_payload_size: usize,
         pmtud_max_probes: u8,
     ) {
+        self.pmtud_settings =
+            discover.then_some((max_send_udp_payload_size, pmtud_max_probes));
         for (_, path) in self.paths.iter_mut() {
             let old_pmtu = path
                 .pmtud
