@@ -4949,7 +4949,9 @@ impl<F: BufFactory> Connection<F> {
             // Generate PMTUD probes only after handshake confirmation to avoid
             // interference from anti-amplification limits.
             if let Ok(send_path) = self.paths.get_mut(send_pid) {
-                let should_probe_pmtu = send_path.validated() &&
+                // A padded PING on a standby path would signal migration.
+                let should_probe_pmtu = send_path.active() &&
+                    send_path.validated() &&
                     send_path.should_send_pmtu_probe(
                         self.handshake_confirmed,
                         self.handshake_completed,
