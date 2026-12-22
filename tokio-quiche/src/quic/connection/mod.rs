@@ -28,6 +28,7 @@ mod error;
 mod id;
 mod map;
 
+pub use self::error::HandshakeClosed;
 pub use self::error::HandshakeError;
 pub use self::id::ConnectionIdGenerator;
 pub use self::id::SharedConnectionIdGenerator;
@@ -510,6 +511,20 @@ where
         self.params.writer_cfg.pending_cid.as_ref()
     }
 
+    /// The destination connection ID the client chose for its first Initial
+    /// packet (the original destination connection ID in RFC 9000).
+    ///
+    /// This is client-chosen and therefore untrusted data. After a stateless
+    /// retry it is recovered from the retry token, not taken from the retried
+    /// Initial; retry tokens do not expire, so it may be the DCID of an
+    /// earlier attempt replayed from the same IP address.
+    ///
+    /// `None` for connections created with
+    /// [`wrap_quiche_conn`](crate::quic::raw::wrap_quiche_conn).
+    pub fn original_dcid(&self) -> Option<&ConnectionId<'static>> {
+        self.params.original_dcid.as_ref()
+    }
+
     /// [boring]'s SSL object for this connection.
     #[doc(hidden)]
     pub fn ssl_mut(&mut self) -> &mut SslRef {
@@ -719,6 +734,8 @@ where
     M: Metrics,
 {
     pub writer_cfg: WriterConfig,
+    /// See [`InitialQuicConnection::original_dcid`].
+    pub original_dcid: Option<ConnectionId<'static>>,
     pub initial_pkt: Option<Incoming>,
     pub dscp_handle: Option<DscpHandle>,
     pub shutdown_tx: mpsc::Sender<()>,

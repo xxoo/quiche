@@ -266,6 +266,8 @@ pub struct WriterConfig {
 #[derive(Default)]
 pub(crate) struct WriteState {
     conn_established: bool,
+    // A receive can produce a flight later, after an async TLS callback.
+    handshake_flight_pending: bool,
     bytes_written: usize,
     segment_size: usize,
     num_pkts: usize,
@@ -684,6 +686,10 @@ where
 
                 self.write_state.has_pending_data &= can_release;
 
+                if did_recv && !qconn.is_established() {
+                    self.write_state.handshake_flight_pending = true;
+                }
+
                 while self.write_state.has_pending_data &&
                     packets_sent < CHECK_INCOMING_QUEUE_RATIO
                 {
@@ -894,6 +900,11 @@ where
             None
         };
 
+        let handshake_bytes_before = self
+            .write_state
+            .handshake_flight_pending
+            .then(|| qconn.stats().handshake_sent_bytes);
+
         let buffer_write_outcome = loop {
             let outcome = self.write_packet_to_buffer(
                 qconn,
@@ -984,6 +995,23 @@ where
         };
 
         self.write_state.conn_established = qconn.is_established();
+
+        // A failed gather can advance the byte counter even if the batch is
+        // never sent.
+        let count_flight = !self.write_state.conn_established &&
+            buffer_write_outcome.is_ok() &&
+            handshake_bytes_before.is_some_and(|before| {
+                qconn.stats().handshake_sent_bytes > before
+            });
+
+        if count_flight {
+            self.audit_log_stats.increment_handshake_flights();
+        }
+
+        if count_flight || self.write_state.conn_established {
+            self.write_state.handshake_flight_pending = false;
+        }
+
         self.write_state.tx_time = tx_time;
         self.write_state.segment_size =
             segment_size.unwrap_or(self.write_state.bytes_written);
@@ -1148,25 +1176,21 @@ where
             let from = from.filter(|_| pinned.is_some() || self.cfg.with_pktinfo);
 
             let dscp = self.dscp_handle.as_ref().and_then(DscpHandle::get);
-            // Don't bypass the socket wrapper when DSCP cannot be applied.
-            let needs_dscp_cmsg =
+            let tx_time = self.write_state.tx_time;
+            // Don't bypass the socket wrapper when control messages cannot be
+            // applied.
+            let needs_cmsg =
                 cfg!(all(target_os = "linux", not(feature = "fuzzing"))) &&
-                    dscp.is_some();
+                    (dscp.is_some() || from.is_some() || tx_time.is_some());
 
             let send_res = if let (Some(udp_socket), true) = (
                 pinned.or_else(|| self.socket.as_udp_socket()),
-                pinned.is_some() || self.cfg.with_gso || needs_dscp_cmsg,
+                pinned.is_some() || self.cfg.with_gso || needs_cmsg,
             ) {
-                // Only UDP supports GSO and per-packet DSCP control messages.
-                let (segment_size, tx_time) = if self.cfg.with_gso {
-                    (
-                        Some(self.write_state.segment_size),
-                        self.write_state.tx_time,
-                    )
-                } else {
-                    (None, None)
-                };
-                send_to(
+                // Only UDP supports GSO and per-packet control messages.
+                let segment_size =
+                    self.cfg.with_gso.then_some(self.write_state.segment_size);
+                match send_to(
                     udp_socket,
                     to,
                     from,
@@ -1179,6 +1203,35 @@ where
                     self.metrics.send_to_wouldblock_duration_s(),
                 )
                 .await
+                {
+                    // Routes that can't segment, such as those without
+                    // checksum offload before Linux 6.11 or through IPsec,
+                    // fail every segmented send with EIO. The kernel sent
+                    // nothing, so resend unsegmented.
+                    #[cfg(all(target_os = "linux", not(feature = "fuzzing")))]
+                    Err(e)
+                        if segment_size.is_some() &&
+                            e.raw_os_error() == Some(libc::EIO) =>
+                    {
+                        log::debug!("UDP segmentation failed with EIO, sending one datagram per call"; "peer_addr" => to);
+                        self.cfg.with_gso = false;
+                        self.metrics.gso_fallback_count().inc();
+                        send_unsegmented(
+                            udp_socket,
+                            to,
+                            from,
+                            current_send_buf,
+                            self.write_state.segment_size,
+                            tx_time,
+                            dscp,
+                            self.metrics
+                                .write_errors(labels::QuicWriteError::WouldBlock),
+                            self.metrics.send_to_wouldblock_duration_s(),
+                        )
+                        .await
+                    },
+                    res => res,
+                }
             } else {
                 self.socket.send_to(current_send_buf, to).await
             };

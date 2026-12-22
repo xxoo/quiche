@@ -99,7 +99,8 @@ impl Pmtud {
     // Keep the working MTU until the probe itself exhausts its retries.
     pub(crate) fn confirm_after_loss(&mut self, packets: usize, bytes: usize) {
         let Some(size) = self.pmtu else { return };
-        if size > MIN_PLPMTU && packets > 0 &&
+        if size > MIN_PLPMTU &&
+            packets > 0 &&
             bytes > packets.saturating_mul(MIN_PLPMTU)
         {
             self.set_probe_size(size);

@@ -134,6 +134,16 @@ where
         ));
         let scid = self.cid_generator.new_connection_id();
 
+        // The DCID the client picked for its first Initial packet. After a
+        // stateless retry, the client's second Initial uses the server's Retry
+        // SCID instead, so the original comes from the retry token.
+        let original_dcid = match &retry_cids {
+            Some(retry_cids) => ConnectionId::from_vec(
+                retry_cids.original_destination_cid.to_vec(),
+            ),
+            None => pending_cid.clone(),
+        };
+
         let Some(mut profile) = config.server_profile_config_mut(profile_index)
         else {
             return Err(io::Error::new(
@@ -196,6 +206,7 @@ where
             server_config: Some(profile_snapshot.connection_config),
             handshake_start_time,
             pending_cid: Some(pending_cid),
+            original_dcid: Some(original_dcid),
             cid_generator: Some(Arc::clone(&self.cid_generator)),
             initial_pkt: Some(incoming),
             fixed_peer_ip,

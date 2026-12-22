@@ -56,6 +56,8 @@ pub(crate) struct Config {
     pub qlog_dir: Option<String>,
     pub qlog_compression: QlogCompression,
     pub has_gso: bool,
+    #[cfg_attr(not(apple_fast), expect(dead_code))]
+    pub has_gro: bool,
     pub pacing_offload: bool,
     pub enable_expensive_packet_count_metrics: bool,
     pub keylog_file: Option<File>,
@@ -85,6 +87,7 @@ impl Config {
         let quic_settings = &params.settings;
         let keylog_file = make_keylog_file(quic_settings, true);
 
+        let has_gro = socket_capabilities.has_gro;
         let has_gso = socket_capabilities.has_gso;
         let pacing_offload =
             make_pacing_offload(quic_settings, &socket_capabilities);
@@ -111,6 +114,7 @@ impl Config {
             qlog_dir: quic_settings.qlog_dir.clone(),
             qlog_compression: quic_settings.qlog_compression,
             has_gso,
+            has_gro,
             pacing_offload,
             enable_expensive_packet_count_metrics: quic_settings
                 .enable_expensive_packet_count_metrics,

@@ -48,6 +48,7 @@ use tokio_util::time::DelayQueue;
 use crate::quic::connection::HandshakeInfo;
 use crate::quic::router::InitialPacketHandler;
 use crate::quic::router::NewConnection;
+use crate::quic::HandshakeClosed;
 use crate::quic::HandshakeError;
 use crate::quic::Incoming;
 use crate::quic::QuicheConnection;
@@ -314,7 +315,8 @@ where
         let scid = conn.source_id();
         if conn.is_closed() || conn.is_draining() {
             log::error!("QUIC connection closed on_incoming"; "scid" => ?scid);
-            Err(self.fail(conn, HandshakeError::ConnectionClosed.into()))
+            let error = HandshakeClosed::from_conn(&conn).into_io_error();
+            Err(self.fail(conn, error))
         } else if conn.is_established() {
             log::debug!("QUIC connection established"; "scid" => ?scid);
 
@@ -322,6 +324,7 @@ where
                 conn,
                 server_config: None,
                 pending_cid: None,
+                original_dcid: None,
                 initial_pkt: None,
                 enable_per_connection_dscp: false,
                 cid_generator: None,
@@ -352,10 +355,7 @@ where
         if pending.conn.is_closed() {
             log::error!("pending connection closed on_timeout"; "scid" => ?scid);
 
-            let error = io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("connection {scid:?} timed out"),
-            );
+            let error = HandshakeClosed::from_conn(&pending.conn).into_io_error();
             return Err(self.fail(pending.conn, error));
         }
 

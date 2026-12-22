@@ -123,6 +123,7 @@ where
 
     let conn_params = QuicConnectionParams {
         writer_cfg,
+        original_dcid: None,
         initial_pkt: None,
         dscp_handle: None,
         shutdown_tx,
