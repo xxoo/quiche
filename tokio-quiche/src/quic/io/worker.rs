@@ -876,7 +876,11 @@ where
         #[cfg(not(feature = "gcongestion"))]
         let gcongestion_enabled = qconn.gcongestion_enabled().unwrap_or(false);
 
-        let initial_release_decision = if gcongestion_enabled {
+        // CONNECTION_CLOSE bypasses the congestion window in quiche. The
+        // close stage has just one flush, so a future pacer deadline would
+        // silently discard it instead of deferring normal traffic.
+        let closing = qconn.local_error().is_some();
+        let initial_release_decision = if gcongestion_enabled && !closing {
             let initial_release_decision = qconn.get_next_release_time();
 
             if let Some(future_release_time) =
@@ -982,16 +986,12 @@ where
             }
         };
 
-        let tx_time = if gcongestion_enabled {
-            initial_release_decision
-                .filter(|_| self.pacing_enabled(qconn))
-                // Return the time from the release decision if
-                // release_decision.time > now, else None.
-                .and_then(|v| v.time(now))
+        let tx_time = if closing || !self.pacing_enabled(qconn) {
+            None
+        } else if gcongestion_enabled {
+            initial_release_decision.and_then(|v| v.time(now))
         } else {
-            send_info
-                .filter(|_| self.pacing_enabled(qconn))
-                .map(|v| v.at)
+            send_info.map(|v| v.at)
         };
 
         self.write_state.conn_established = qconn.is_established();
@@ -2072,6 +2072,43 @@ mod tests {
                 );
                 assert_eq!(worker.write_state.next_release_time, Some(deadline));
             }
+        }
+    }
+
+    #[test]
+    fn connection_close_bypasses_future_release() {
+        for pacing_offload in [false, true] {
+            let mut pipe = pacing_test_pipe(true);
+            let release = prime_future_release(&mut pipe);
+            let current_cid = pipe.server.source_id().into_owned();
+            let generated = ConnectionId::from_vec(vec![0x6d; 20]);
+            let (mut worker, _commands) = cid_test_worker(current_cid, generated);
+            worker.cfg.local_addr = Pipe::server_addr();
+            worker.cfg.peer_addr = Pipe::client_addr();
+            worker.cfg.pacing_offload = pacing_offload;
+            let before = pipe.server.stats().dgram_sent;
+            pipe.server.close(true, 42, b"").unwrap();
+            assert!(
+                Instant::now() + pipe.server.max_release_into_future() < release
+            );
+            let mut packet = [0; 1350];
+            let written = worker
+                .gather_data_from_quiche_conn(
+                    &mut pipe.server,
+                    &mut packet,
+                    false,
+                )
+                .unwrap();
+            assert!(written > 0);
+            assert_eq!(worker.write_state.tx_time, None);
+            assert_eq!(pipe.server.stats().dgram_sent, before);
+            pipe.client
+                .recv(&mut packet[..written], quiche::RecvInfo {
+                    from: Pipe::server_addr(),
+                    to: Pipe::client_addr(),
+                })
+                .unwrap();
+            assert_eq!(pipe.client.peer_error().unwrap().error_code, 42);
         }
     }
 
