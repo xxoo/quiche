@@ -98,6 +98,14 @@ impl Pacer {
         }
     }
 
+    /// Discard any shadow pacing debt or credit when taking over again.
+    pub(super) fn resume(&mut self) {
+        self.ideal_next_packet_send_time = ReleaseTime::Immediate;
+        self.burst_tokens = 0;
+        self.lumpy_tokens = 0;
+        self.pacing_limited = false;
+    }
+
     pub fn get_next_release_time(&self) -> ReleaseDecision {
         if !self.enabled {
             return ReleaseDecision {

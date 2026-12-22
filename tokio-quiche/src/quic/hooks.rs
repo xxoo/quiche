@@ -68,6 +68,15 @@ pub struct ClientInitialInfo<'a> {
 
 /// A set of hooks executed at the level of a [quiche::Connection].
 pub trait ConnectionHook {
+    /// Called once on a freshly created client or server connection, before
+    /// it processes the first flight or sends early data. The profile is
+    /// None on clients and on servers using the default configuration.
+    fn on_connection_created(
+        &self, _conn: &mut QuicheConnection, _profile_index: Option<usize>,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Constructs an optional [`SslContextBuilder`].
     ///
     /// This method allows full customization of quiche's SSL context, for
