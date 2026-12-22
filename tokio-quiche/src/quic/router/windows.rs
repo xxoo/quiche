@@ -312,18 +312,15 @@ fn coalesced_segment_size(mut control: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::super::InboundPacketRouter;
-    use super::super::InitialPacketHandler;
-    use super::super::NewConnection;
+    use super::super::NoopInitialHandler;
     use super::*;
 
     use crate::metrics::DefaultMetrics;
-    use crate::quic::connection::Incoming;
     use crate::settings::Config;
     use crate::socket::Socket;
     use crate::socket::SocketCapabilities;
     use crate::ConnectionParams;
 
-    use quiche::Header;
     use std::sync::Arc;
     use std::time::Duration;
     use windows_sys::Win32::Networking::WinSock::IPPROTO_IP;
@@ -335,16 +332,6 @@ mod tests {
         DefaultMetrics,
         NoopInitialHandler,
     >;
-
-    struct NoopInitialHandler;
-    impl InitialPacketHandler for NoopInitialHandler {
-        fn handle_initials(
-            &mut self, _incoming: Incoming, _hdr: Header<'static>,
-            _quiche_config: &mut quiche::Config,
-        ) -> io::Result<Option<NewConnection>> {
-            Ok(None)
-        }
-    }
 
     #[rstest::rstest]
     #[case::reported_as_one(1200, Some(1200), Segments::One)]

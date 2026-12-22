@@ -1157,6 +1157,19 @@ pub struct NewConnection {
     server_initial_metadata: Option<ServerInitialMetadata>,
 }
 
+#[cfg(test)]
+struct NoopInitialHandler;
+
+#[cfg(test)]
+impl InitialPacketHandler for NoopInitialHandler {
+    fn handle_initials(
+        &mut self, _incoming: Incoming, _hdr: Header<'static>,
+        _quiche_config: &mut Config,
+    ) -> io::Result<Option<NewConnection>> {
+        Ok(None)
+    }
+}
+
 // TODO: the router module is private so we can't move these to /tests
 // TODO: Rewrite tests to be Windows compatible
 #[cfg(all(test, unix))]
@@ -1917,16 +1930,6 @@ mod tests {
                 b"\x40THIS_20_BYTE_CONN_ID\x06payload_payload_payload";
             buf.put_slice(DUMMY_QUIC_PACKET);
             Poll::Ready(Ok(()))
-        }
-    }
-
-    struct NoopInitialHandler;
-    impl InitialPacketHandler for NoopInitialHandler {
-        fn handle_initials(
-            &mut self, _incoming: Incoming, _hdr: Header<'static>,
-            _quiche_config: &mut Config,
-        ) -> io::Result<Option<NewConnection>> {
-            Ok(None)
         }
     }
 
