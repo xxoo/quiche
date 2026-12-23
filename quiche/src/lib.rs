@@ -6102,14 +6102,10 @@ impl<F: BufFactory> Connection<F> {
         path: &mut path::Path, pacing: bool,
         controller: Option<Arc<dyn ExternalSendController>>,
     ) -> Result<()> {
-        let recovery::Recovery::GCongestion(r) = &mut path.recovery else {
-            return Err(Error::InvalidState);
-        };
         if !pacing {
             return Err(Error::InvalidState);
         }
-        r.set_send_controller(controller);
-        Ok(())
+        path.set_send_controller(controller)
     }
 
     /// Returns the application sender installed on this connection.
@@ -9196,9 +9192,12 @@ impl<F: BufFactory> Connection<F> {
                         &self.trace_id,
                     )?;
 
-                    if let Some(pmtud) = p.pmtud.as_mut() {
-                        pmtud.confirm_after_loss(lost_packets, lost_bytes);
-                    }
+                    p.on_pmtu_feedback(
+                        lost_packets,
+                        lost_bytes,
+                        acked_packets,
+                        acked_bytes,
+                    );
 
                     let skip_pn = self.pkt_num_manager.skip_pn();
                     let largest_acked =
@@ -10061,11 +10060,9 @@ impl<F: BufFactory> Connection<F> {
         if let Some(controller) = &self.send_controller {
             controller.on_path_change(now);
             for (pid, path) in self.paths.iter_mut() {
-                if let recovery::Recovery::GCongestion(r) = &mut path.recovery {
-                    r.set_send_controller(
-                        (pid == path_id).then(|| controller.clone()),
-                    );
-                }
+                path.set_send_controller(
+                    (pid == path_id).then(|| controller.clone()),
+                )?;
             }
         }
         Ok(())

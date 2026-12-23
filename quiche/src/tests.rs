@@ -10643,8 +10643,6 @@ fn is_readable(
     assert!(!pipe.client.is_readable());
 }
 
-/// Tests that the dgram_lost stat is incremented when a DATAGRAM frame is
-/// declared lost.
 #[derive(Default)]
 struct ExternalEvents {
     sent: Vec<(u64, usize)>,
@@ -10736,6 +10734,171 @@ fn external_sender_tracks_encrypted_datagrams_and_late_acks() -> Result<()> {
     Ok(())
 }
 
+fn pmtu_pipe(external: bool) -> Result<test_utils::Pipe> {
+    let mut config = test_utils::Pipe::default_config("bbr2_gcongestion")?;
+    config.enable_pacing(true);
+    config.enable_dgram(true, 16, 16);
+    config.set_max_send_udp_payload_size(1400);
+    config.discover_pmtu(true);
+    let mut pipe = test_utils::Pipe::with_config(&mut config)?;
+    if external {
+        pipe.client.set_external_send_controller(Some(Arc::new(
+            TestSender::default(),
+        )))?;
+    }
+    pipe.handshake()?;
+    pipe.advance()?;
+    assert_eq!(pipe.client.pmtu(), Some(1400));
+    Ok(pipe)
+}
+
+fn datagram_loss_flight(
+    pipe: &mut test_utils::Pipe, dropped: &[usize], delivered: usize,
+) -> Result<()> {
+    for &size in dropped {
+        pipe.client.dgram_send(&vec![1; size])?;
+    }
+    for _ in 0..4 {
+        pipe.client.dgram_send(&vec![2; delivered])?;
+    }
+    let flight = test_utils::emit_flight(&mut pipe.client)?;
+    assert_eq!(flight.len(), dropped.len() + 4);
+    test_utils::process_flight(
+        &mut pipe.server,
+        flight.into_iter().skip(dropped.len()).collect(),
+    )?;
+    let acks = test_utils::emit_flight(&mut pipe.server)?;
+    test_utils::process_flight(&mut pipe.client, acks)?;
+    Ok(())
+}
+
+#[test]
+fn external_sender_pmtu_evidence_after_time_threshold_loss() -> Result<()> {
+    let mut pipe = pmtu_pipe(true)?;
+    let pn = pipe.client.next_pkt_num;
+    let status = pipe.client.handshake_status();
+    let path = pipe.client.paths.get_active_mut()?;
+    let epoch = packet::Epoch::Application;
+    let now = Instant::now();
+    for (n, bytes) in [(pn, 1280), (pn + 1, 900)] {
+        path.recovery.on_packet_sent(
+            test_utils::helper_packet_sent(n, now, bytes),
+            epoch,
+            status,
+            now,
+            "",
+        );
+    }
+
+    // The gap is smaller than the packet threshold. The timer will
+    // declare the loss while no new ACK is being processed.
+    let mut ranges = ranges::RangeSet::default();
+    ranges.insert(pn + 1..pn + 2);
+    let ack = path.recovery.on_ack_received(
+        &ranges,
+        0,
+        epoch,
+        status,
+        now + Duration::from_millis(10),
+        None,
+        "",
+    )?;
+    assert_eq!(ack.lost_packets, 0);
+    let timeout = path.on_loss_detection_timeout(
+        status,
+        now + Duration::from_secs(1),
+        false,
+        "",
+    );
+    assert_eq!(timeout.lost_packets, 1);
+    assert!(path.pmtud.as_ref().unwrap().should_probe());
+    path.on_pmtu_feedback(0, 0, 1, 1280);
+    assert_eq!(pipe.client.pmtu(), Some(1400));
+    Ok(())
+}
+
+#[rstest]
+fn external_sender_pmtu_evidence_in_a_later_ack(
+    #[values(false, true)] detach: bool,
+) -> Result<()> {
+    let mut pipe = pmtu_pipe(true)?;
+    datagram_loss_flight(&mut pipe, &[1280], 900)?;
+    assert_eq!(pipe.client.pmtu(), None);
+
+    // Lose a confirmation probe, then acknowledge regular data large
+    // enough to cover the original loss on the same path.
+    let probe = test_utils::emit_flight(&mut pipe.client)?;
+    assert_eq!(probe[0].0.len(), 1400);
+    if detach {
+        pipe.client.set_external_send_controller(None)?;
+    }
+    datagram_loss_flight(&mut pipe, &[], 1280)?;
+    assert_eq!(pipe.client.pmtu(), (!detach).then_some(1400));
+    assert_eq!(pipe.client.stats().lost, 1);
+    Ok(())
+}
+
+#[test]
+fn external_sender_pmtu_check_on_an_inactive_path_requires_a_probe() -> Result<()>
+{
+    let mut pipe = pmtu_pipe(true)?;
+    for conn in [&mut pipe.client, &mut pipe.server] {
+        let (cid, token) = test_utils::create_cid_and_reset_token(16);
+        conn.new_scid(&cid, token, true)?;
+    }
+    pipe.advance()?;
+    datagram_loss_flight(&mut pipe, &[1280], 900)?;
+    assert_eq!(pipe.client.pmtu(), None);
+
+    let old = pipe.client.paths.get_active_path_id()?;
+    pipe.client.migrate(
+        "127.0.0.1:5678".parse().unwrap(),
+        test_utils::Pipe::server_addr(),
+    )?;
+    let path = pipe.client.paths.get_mut(old)?;
+    path.on_pmtu_feedback(0, 0, 1, 1350);
+    assert!(path.pmtud.as_ref().unwrap().should_probe());
+    Ok(())
+}
+
+// A path carrying DATAGRAMs with independent losses can acknowledge a
+// packet the size of the lost one in the very ACK that declares the loss.
+#[rstest]
+#[case::equal_size(true, &[1206], 1206, false)]
+#[case::larger_delivery(true, &[1206], 1240, false)]
+#[case::several_losses(true, &[1206, 1240], 1240, false)]
+#[case::mixed_losses(true, &[1180, 1280], 1240, true)]
+#[case::only_small_packets_arrive(true, &[1206], 900, true)]
+#[case::native_sender(false, &[1206], 1206, true)]
+fn external_sender_pmtu_evidence(
+    #[case] external: bool, #[case] dropped: &[usize], #[case] delivered: usize,
+    #[case] probe: bool,
+) -> Result<()> {
+    let mut pipe = pmtu_pipe(external)?;
+    datagram_loss_flight(&mut pipe, dropped, delivered)?;
+    assert_eq!(pipe.client.stats().lost, dropped.len());
+    assert_eq!(pipe.client.pmtu().is_none(), probe);
+
+    if probe {
+        // A real drop in MTU still triggers discovery. Discard full
+        // probes while acknowledging small packets on the same path.
+        for _ in 0..pmtud::MAX_PROBES_DEFAULT {
+            let flight = test_utils::emit_flight(&mut pipe.client)?;
+            assert_eq!(flight[0].0.len(), 1400);
+            test_utils::trigger_ack_based_loss(
+                &mut pipe.client,
+                &mut pipe.server,
+            );
+        }
+        // Lost frames are consumed on the next send.
+        pipe.client.send_ack_eliciting()?;
+        test_utils::emit_flight(&mut pipe.client)?;
+        let mtu = pipe.client.paths.get_active()?.pmtud.as_ref().unwrap();
+        assert_eq!(mtu.get_current_mtu(), 1200);
+    }
+    Ok(())
+}
+
 #[test]
 fn external_sender_follows_active_path_and_receives_pto() -> Result<()> {
     let mut config = test_utils::Pipe::default_config("bbr2_gcongestion")?;
@@ -10780,6 +10943,8 @@ fn external_sender_requires_paced_gcongestion() -> Result<()> {
     Ok(())
 }
 
+/// Tests that the dgram_lost stat is incremented when a DATAGRAM frame is
+/// declared lost.
 #[rstest]
 fn dgram_lost_stat(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

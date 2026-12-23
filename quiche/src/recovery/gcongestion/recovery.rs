@@ -543,6 +543,13 @@ pub struct GRecovery {
 }
 
 impl GRecovery {
+    /// The current loss batch excludes PMTU probes. Only external
+    /// controllers use ordinary packet deliveries to rule out a size loss.
+    pub(crate) fn external_lost_size(&self) -> Option<usize> {
+        self.send_controller.as_ref()?;
+        self.lost_reuse.iter().map(|p| p.bytes_lost).max()
+    }
+
     pub(crate) fn set_send_controller(
         &mut self, controller: Option<Arc<dyn ExternalSendController>>,
     ) {
