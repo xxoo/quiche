@@ -521,7 +521,19 @@ where
             .send(ConnectionMapCommand::UnmapCid { cid, owner });
     }
 
+    fn retire_pending_cid(&mut self) {
+        if let Some(cid) = self.cfg.pending_cid.take() {
+            self.unmap_cid(cid);
+        }
+    }
+
     async fn refresh_connection_ids(&mut self, qconn: &mut QuicheConnection) {
+        // The application can start in 0-RTT. Late early-data packets
+        // still use the Initial DCID until the handshake completes.
+        if qconn.is_established() {
+            self.retire_pending_cid();
+        }
+
         // Top up the connection's active CIDs
         self.fill_available_scids(qconn).await;
 
@@ -1554,9 +1566,8 @@ where
     fn on_conn_established<App: ApplicationOverQuic>(
         &mut self, qconn: &mut QuicheConnection, driver: &mut App,
     ) -> QuicResult<()> {
-        // Only calculate the QUIC handshake duration and call the driver's
-        // on_conn_established hook if this is the first time
-        // is_established == true.
+        // Notify the driver once when the application can start, including
+        // when early data is available before handshake completion.
         if self.audit_log_stats.transport_handshake_duration_us() == -1 {
             self.handshake_info.set_elapsed();
             let handshake_info = &self.handshake_info;
@@ -1565,10 +1576,6 @@ where
                 .set_transport_handshake_duration(handshake_info.elapsed());
 
             driver.on_conn_established(qconn, handshake_info)?;
-        }
-
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
         }
 
         Ok(())
@@ -1731,9 +1738,7 @@ where
     }
 
     fn close_connection(&mut self, qconn: &mut QuicheConnection) {
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
-        }
+        self.retire_pending_cid();
         while let Some(retired_cid) = qconn.retired_scid_next() {
             self.unmap_cid(retired_cid);
         }
@@ -2349,6 +2354,39 @@ mod tests {
         worker.write_state.next_release_time = Some(deadline);
         worker.refresh_gcongestion_release_time(&pipe.server, now);
         assert_eq!(worker.write_state.next_release_time, Some(deadline));
+    }
+
+    #[tokio::test]
+    async fn pending_cid_is_retired_once_at_handshake_completion() {
+        let mut pipe = test_pipe();
+        let current_cid = pipe.server.source_id().into_owned();
+        let pending = pipe.client.destination_id().into_owned();
+        let (mut worker, mut commands) =
+            cid_test_worker(current_cid.clone(), current_cid.clone());
+        worker.cid_generator = None;
+        worker.cfg.pending_cid = Some(pending.clone());
+        assert!(worker
+            .route_cleanup
+            .as_mut()
+            .unwrap()
+            .track(pending.clone()));
+
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(commands.try_recv().is_err());
+
+        pipe.handshake().unwrap();
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ConnectionMapCommand::UnmapCid { cid, owner: Some(_) })
+                if cid == pending
+        ));
+        let cleanup = worker.route_cleanup.as_ref().unwrap();
+        assert!(!cleanup.tracks(&pending));
+        assert!(cleanup.tracks(&current_cid));
+
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(commands.try_recv().is_err());
     }
 
     #[tokio::test]
