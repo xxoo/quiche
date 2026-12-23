@@ -943,24 +943,20 @@ where
                 break outcome;
             }
 
+            // Never ask quiche to write to an empty tail. The legacy
+            // pacer can additionally restrict the batch to its send quantum.
+            let max_send_size = send_buf.len();
             #[cfg(not(feature = "gcongestion"))]
-            let max_send_size = if !gcongestion_enabled {
-                // Only call qconn.send_quantum when !gcongestion_enabled.
+            let max_send_size = if gcongestion_enabled {
+                max_send_size
+            } else {
                 tune_max_send_size(
                     segment_size,
                     qconn.send_quantum(),
-                    send_buf.len(),
+                    max_send_size,
                 )
-            } else {
-                usize::MAX
             };
 
-            #[cfg(feature = "gcongestion")]
-            let max_send_size = usize::MAX;
-
-            // If segment_size is known, update the maximum of
-            // GSO sender buffer size to the multiple of
-            // segment_size.
             let buffer_is_full = self.write_state.num_pkts ==
                 UDP_MAX_SEGMENT_COUNT ||
                 self.write_state.bytes_written >= max_send_size;
@@ -1126,16 +1122,15 @@ where
             },
 
             Err(QuicheError::Done) => {
-                // Flush the current buffer to network. If no other path needs
-                // to be flushed to the network also yield the work loop task.
-                //
-                // Otherwise the write loop will start again and the next path
-                // will be selected.
-                let has_pending_paths =
+                // After a successful write, Done may only mean the next
+                // packet did not fit the GSO segment or remaining buffer.
+                // Flush, then try this path with a fresh buffer. Done on
+                // an empty buffer leaves no selected path to requeue.
+                self.write_state
+                    .pending_paths
+                    .extend(self.write_state.selected_path);
+                self.write_state.has_pending_data =
                     !self.write_state.pending_paths.is_empty();
-
-                // Keep writing if there are paths left to try.
-                self.write_state.has_pending_data = has_pending_paths;
 
                 Ok(0)
             },
@@ -2240,6 +2235,65 @@ mod tests {
             assert_eq!(pipe.server.stats().sent, sent + 1);
             assert_eq!(pipe.server.stats().dgram_sent, dgram_sent + 1);
             assert_eq!(pipe.server.dgram_send_queue_len(), 0);
+        }
+    }
+
+    #[test]
+    fn gso_short_segment_or_buffer_does_not_strand_a_datagram() {
+        let full = UDP_MAX_GSO_PACKET_SIZE;
+        let mut packet = vec![0; full];
+        for (first, tail) in [
+            (8, None),
+            (GSO_THRESHOLD, None),
+            (GSO_THRESHOLD, Some(0)),
+            (GSO_THRESHOLD, Some(1)),
+        ] {
+            let mut pipe = pacing_test_pipe(false);
+            let current = pipe.server.source_id().into_owned();
+            let generated = ConnectionId::from_vec(vec![0x6e; 20]);
+            let (mut worker, _commands) = cid_test_worker(current, generated);
+            worker.cfg.local_addr = Pipe::server_addr();
+            worker.cfg.peer_addr = Pipe::client_addr();
+            worker.cfg.with_gso = true;
+
+            let lead = vec![1; first];
+            let room = if let Some(tail) = tail {
+                // Measure a real encrypted packet, including its QUIC header.
+                pipe.server.dgram_send(&lead).unwrap();
+                pipe.server.send(&mut packet).unwrap().0 + tail
+            } else {
+                full
+            };
+            let capacity = pipe.server.dgram_max_writable_len().unwrap();
+            pipe.server.dgram_send(&lead).unwrap();
+            pipe.server.dgram_send(&vec![2; capacity]).unwrap();
+
+            // The second DATAGRAM cannot fit in this batch. Drain it
+            // without another read, timeout or application wakeup.
+            for (space, packets, pending) in
+                [(room, 1, 1), (full, 1, 0), (full, 0, 0)]
+            {
+                worker
+                    .gather_data_from_quiche_conn(
+                        &mut pipe.server,
+                        &mut packet[..space],
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(worker.write_state.num_pkts, packets);
+                assert_eq!(pipe.server.dgram_send_queue_len(), pending);
+                if pending != 0 {
+                    assert!(worker.write_state.has_pending_data);
+                    if let Some(tail) = tail {
+                        assert_eq!(
+                            space - worker.write_state.bytes_written,
+                            tail
+                        );
+                    }
+                }
+            }
+            // No progress with a full buffer must allow the worker to sleep.
+            assert!(!worker.write_state.has_pending_data);
         }
     }
 
