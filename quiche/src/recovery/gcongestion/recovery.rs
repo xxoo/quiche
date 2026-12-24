@@ -7,6 +7,7 @@ use crate::Result;
 
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -32,6 +33,7 @@ use crate::recovery::RecoveryConfig;
 use crate::recovery::RecoveryOps;
 use crate::recovery::RecoveryStats;
 use crate::recovery::ReleaseDecision;
+use crate::recovery::ReleaseTime;
 use crate::recovery::Sent;
 use crate::recovery::StartupExit;
 use crate::recovery::GRANULARITY;
@@ -41,6 +43,7 @@ use crate::recovery::MAX_OUTSTANDING_NON_ACK_ELICITING;
 use crate::recovery::MAX_PACKET_THRESHOLD;
 use crate::recovery::MAX_PTO_PROBES_COUNT;
 use crate::recovery::PACKET_REORDER_TIME_THRESHOLD;
+use crate::ExternalSendController;
 
 use super::bbr2::BBRv2;
 use super::pacer::Pacer;
@@ -536,9 +539,26 @@ pub struct GRecovery {
     lost_reuse: Vec<Lost>,
 
     pacer: Pacer,
+    send_controller: Option<Arc<dyn ExternalSendController>>,
 }
 
 impl GRecovery {
+    /// The current loss batch excludes PMTU probes. Only external
+    /// controllers use ordinary packet deliveries to rule out a size loss.
+    pub(crate) fn external_lost_size(&self) -> Option<usize> {
+        self.send_controller.as_ref()?;
+        self.lost_reuse.iter().map(|p| p.bytes_lost).max()
+    }
+
+    pub(crate) fn set_send_controller(
+        &mut self, controller: Option<Arc<dyn ExternalSendController>>,
+    ) {
+        if self.send_controller.is_some() && controller.is_none() {
+            self.pacer.resume();
+        }
+        self.send_controller = controller;
+    }
+
     #[cfg(feature = "qlog")]
     fn send_rate(&self) -> Bandwidth {
         self.pacer.send_rate().unwrap_or(Bandwidth::zero())
@@ -589,6 +609,7 @@ impl GRecovery {
 
             outstanding_non_ack_eliciting: 0,
 
+            send_controller: None,
             pacer: Pacer::new(
                 recovery_config.pacing,
                 cc,
@@ -620,6 +641,14 @@ impl GRecovery {
             now,
             lost,
         );
+
+        if let Some(controller) = &self.send_controller {
+            if epoch == packet::Epoch::Application {
+                for pkt in lost.iter() {
+                    controller.on_loss(now, pkt.packet_number);
+                }
+            }
+        }
 
         self.bytes_in_flight
             .saturating_subtract(lost_bytes + pmtud_lost_bytes, now);
@@ -776,11 +805,12 @@ impl RecoveryOps for GRecovery {
         &mut self, pkt: Sent, epoch: packet::Epoch,
         handshake_status: HandshakeStatus, now: Instant, trace_id: &str,
     ) {
-        let time_sent = if self.time_sent_set_to_now {
-            now
-        } else {
-            self.get_next_release_time().time(now).unwrap_or(now)
-        };
+        let time_sent =
+            if self.send_controller.is_some() || self.time_sent_set_to_now {
+                now
+            } else {
+                self.get_next_release_time().time(now).unwrap_or(now)
+            };
 
         let epoch = &mut self.epochs[epoch];
 
@@ -986,6 +1016,11 @@ impl RecoveryOps for GRecovery {
         };
 
         self.pto_count += 1;
+        if let Some(controller) = &self.send_controller {
+            if epoch == packet::Epoch::Application {
+                controller.on_probe_timeout(now);
+            }
+        }
 
         let epoch = &mut self.epochs[epoch];
 
@@ -1121,6 +1156,11 @@ impl RecoveryOps for GRecovery {
     }
 
     fn cwnd(&self) -> usize {
+        if let Some(controller) = &self.send_controller {
+            return controller
+                .congestion_window()
+                .max(2 * self.max_datagram_size);
+        }
         self.pacer.get_congestion_window()
     }
 
@@ -1272,6 +1312,14 @@ impl RecoveryOps for GRecovery {
     }
 
     fn get_next_release_time(&self) -> ReleaseDecision {
+        if let Some(controller) = &self.send_controller {
+            return ReleaseDecision {
+                time: controller
+                    .release_time()
+                    .map_or(ReleaseTime::Immediate, ReleaseTime::At),
+                allow_burst: false,
+            };
+        }
         self.pacer.get_next_release_time()
     }
 

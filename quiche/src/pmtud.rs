@@ -26,6 +26,15 @@ pub(crate) const MAX_PROBES_DEFAULT: u8 = 3;
 /// For QUIC, this is 1200 bytes per https://datatracker.ietf.org/doc/html/rfc9000#section-14.1
 const MIN_PLPMTU: usize = crate::MIN_CLIENT_INITIAL_LEN;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ProbeFlight {
+    #[default]
+    Idle,
+    Pending,
+    /// Ordinary traffic has already answered this probe's size check.
+    Superseded,
+}
+
 #[derive(Default)]
 pub struct Pmtud {
     /// The PMTU after the completion of PMTUD.
@@ -46,7 +55,7 @@ pub struct Pmtud {
     largest_successful_probe_size: Option<usize>,
 
     /// Indicates if a PMTUD probe is in flight. Used to limit probes to 1/RTT.
-    in_flight: bool,
+    flight: ProbeFlight,
 
     /// The number of times the current probe size has failed.
     probe_failure_count: u8,
@@ -54,6 +63,10 @@ pub struct Pmtud {
     /// The maximum number of failed probe attempts before treating a size as
     /// failed.
     max_probes: u8,
+
+    /// Largest suspect size during loss-driven confirmation for an
+    /// external sender. Discovery and explicit revalidation require probes.
+    loss_check_size: Option<usize>,
 }
 
 impl Pmtud {
@@ -97,14 +110,39 @@ impl Pmtud {
 
     // A loss batch larger on average than the QUIC minimum warrants a probe.
     // Keep the working MTU until the probe itself exhausts its retries.
-    pub(crate) fn confirm_after_loss(&mut self, packets: usize, bytes: usize) {
-        let Some(size) = self.pmtu else { return };
-        if size > MIN_PLPMTU &&
-            packets > 0 &&
-            bytes > packets.saturating_mul(MIN_PLPMTU)
+    pub(crate) fn confirm_after_loss(
+        &mut self, packets: usize, bytes: usize, largest: Option<usize>,
+    ) {
+        if let (Some(required), Some(lost)) = (&mut self.loss_check_size, largest)
         {
+            *required = (*required).max(lost);
+        }
+        let Some(size) = self.pmtu else { return };
+        if size > MIN_PLPMTU && bytes > packets.saturating_mul(MIN_PLPMTU) {
             self.set_probe_size(size);
+            self.loss_check_size = largest;
             self.pmtu = None;
+        }
+    }
+
+    /// On sender detachment, only a probe may finish an outstanding
+    /// check. Preserve its retry budget and any already resolved flight.
+    pub(crate) fn require_probe(&mut self) {
+        self.loss_check_size = None;
+    }
+
+    /// A validated ACK on this path proves that a packet at least as
+    /// large as the mean arrived. Keep the working size if this covers
+    /// every suspected loss. Only actual probes can raise that size.
+    pub(crate) fn observe_delivery(&mut self, packets: usize, bytes: usize) {
+        if self
+            .loss_check_size
+            .is_some_and(|size| bytes / packets >= size)
+        {
+            if self.flight == ProbeFlight::Pending {
+                self.flight = ProbeFlight::Superseded;
+            }
+            self.set_pmtu(self.get_current_mtu());
         }
     }
 
@@ -113,7 +151,7 @@ impl Pmtud {
     /// Checks there are no probes in flight, that a PMTU has not been
     /// found, and that the minimum supported MTU has not been reached.
     pub fn should_probe(&self) -> bool {
-        !self.in_flight &&
+        self.flight == ProbeFlight::Idle &&
             self.pmtu.is_none() &&
             self.smallest_failed_probe_size != Some(MIN_PLPMTU)
     }
@@ -191,7 +229,11 @@ impl Pmtud {
 
     /// Sets whether a probe is currently in flight for this connection.
     pub fn set_in_flight(&mut self, in_flight: bool) {
-        self.in_flight = in_flight;
+        self.flight = if in_flight {
+            ProbeFlight::Pending
+        } else {
+            ProbeFlight::Idle
+        };
     }
 
     /// Records a successful probe and returns the largest successful probe size
@@ -205,7 +247,7 @@ impl Pmtud {
         );
 
         self.update_probe_size();
-        self.in_flight = false;
+        self.flight = ProbeFlight::Idle;
 
         self.largest_successful_probe_size
     }
@@ -217,6 +259,12 @@ impl Pmtud {
         if probe_size > self.maximum_supported_mtu {
             return;
         }
+        // Data delivery can finish a confirmation with a probe still
+        // outstanding. Its loss must not penalize the next check.
+        if std::mem::take(&mut self.flight) == ProbeFlight::Superseded {
+            return;
+        }
+
         // Treat errant probes as if they failed at the minimum supported MTU
         let probe_size = std::cmp::max(probe_size, MIN_PLPMTU);
         self.probe_failure_count += 1;
@@ -226,7 +274,6 @@ impl Pmtud {
                 "Probe size {} failed ({}/{}), will retry",
                 probe_size, self.probe_failure_count, self.max_probes
             );
-            self.in_flight = false;
             return;
         }
 
@@ -245,33 +292,21 @@ impl Pmtud {
 
         self.probe_failure_count = 0;
         self.update_probe_size();
-        self.in_flight = false;
     }
 
-    // Resets PMTUD internals such that PMTUD will be recalculated
-    // on the next opportunity
     fn restart_pmtud(&mut self) {
-        self.set_probe_size(self.maximum_supported_mtu);
-        self.smallest_failed_probe_size = None;
-        self.largest_successful_probe_size = None;
-        self.pmtu = None;
-        self.probe_failure_count = 0;
+        *self = self.for_new_path();
     }
 
-    // Checks that a probe of PMTU size can be ack'd by enabling
-    // a probe on the next opportunity. If this probe is dropped
-    // PMTUD will restart from a fresh state
+    // Discard all evidence and start with the last confirmed size.
     pub fn revalidate_pmtu(&mut self) {
         let probe_size = self.pmtu.unwrap_or(self.maximum_supported_mtu);
+        self.restart_pmtud();
         self.set_probe_size(probe_size);
-        self.smallest_failed_probe_size = None;
-        self.largest_successful_probe_size = None;
-        self.pmtu = None;
-        self.in_flight = false;
-        self.probe_failure_count = 0;
     }
 
     fn set_pmtu(&mut self, successful_probe_size: usize) {
+        self.loss_check_size = None;
         self.pmtu = Some(successful_probe_size);
         self.probe_size = successful_probe_size;
         self.probe_failure_count = 0;
@@ -308,18 +343,78 @@ mod tests {
     fn data_loss_checks_the_path_before_lowering_its_working_size() {
         let mut p = Pmtud::new(1452, 2);
         p.successful_probe(1452);
-        p.confirm_after_loss(1, 200);
+        p.confirm_after_loss(1, 200, None);
         assert!(!p.should_probe());
-        p.confirm_after_loss(2, 2904);
+        p.confirm_after_loss(2, 2904, None);
         assert!(p.should_probe());
         assert_eq!(p.get_current_mtu(), 1452);
         p.successful_probe(1452);
         assert_eq!(p.get_pmtu(), Some(1452));
-        p.confirm_after_loss(1, 1452);
+        p.confirm_after_loss(1, 1452, None);
         p.failed_probe(1452);
         assert_eq!(p.get_current_mtu(), 1452);
         p.failed_probe(1452);
         assert_eq!(p.get_current_mtu(), MIN_PLPMTU);
+    }
+
+    #[test]
+    fn external_confirmation_keeps_the_largest_outstanding_loss() {
+        let mut p = Pmtud::new(1400, 2);
+        p.successful_probe(1400);
+        p.confirm_after_loss(1, 1250, Some(1250));
+        p.set_in_flight(true);
+        p.confirm_after_loss(1, 1320, Some(1320));
+        p.observe_delivery(2, 2600);
+        assert_eq!(p.get_pmtu(), None);
+        p.observe_delivery(2, 2640);
+        assert_eq!(p.get_pmtu(), Some(1400));
+        p.failed_probe(1400);
+        assert_eq!(p.get_pmtu(), Some(1400));
+
+        // A late loss from that flight cannot consume another check's retry.
+        p.confirm_after_loss(1, 1275, Some(1275));
+        assert!(p.should_probe());
+        p.failed_probe(1400);
+        assert_eq!(p.get_current_mtu(), 1400);
+        p.failed_probe(1400);
+        assert_eq!(p.get_current_mtu(), MIN_PLPMTU);
+        p.observe_delivery(1, 1300);
+        assert!(p.should_probe());
+    }
+
+    #[test]
+    fn completed_probe_loss_does_not_spend_a_new_budget() {
+        let mut p = Pmtud::new(1400, 1);
+        p.successful_probe(1400);
+        p.confirm_after_loss(1, 1250, Some(1250));
+        p.set_in_flight(true);
+        p.observe_delivery(1, 1250);
+
+        // A new loss arrives before the previous probe is declared lost.
+        p.confirm_after_loss(1, 1350, Some(1350));
+        p.failed_probe(1400);
+        assert_eq!(p.get_current_mtu(), 1400);
+        assert!(p.should_probe());
+        p.set_in_flight(true);
+        p.failed_probe(1400);
+        assert_eq!(p.get_current_mtu(), MIN_PLPMTU);
+    }
+
+    #[test]
+    fn ordinary_delivery_cannot_finish_discovery_or_revalidation() {
+        let mut p = Pmtud::new(1400, 2);
+        p.observe_delivery(1, 1400);
+        assert!(p.should_probe());
+        p.successful_probe(1400);
+        p.confirm_after_loss(1, 1234, Some(1234));
+        p.revalidate_pmtu();
+        p.observe_delivery(1, 1400);
+        assert!(p.should_probe());
+        assert_eq!(p.get_current_mtu(), MIN_PLPMTU);
+        p.successful_probe(1400);
+        p.confirm_after_loss(1, 1234, None);
+        p.observe_delivery(1, 1400);
+        assert!(p.should_probe());
     }
 
     #[test]
@@ -560,7 +655,7 @@ mod tests {
     fn pmtud_revalidation_discards_incomplete_probe_state() {
         let mut pmtud = Pmtud::new(1500, 1);
         pmtud.failed_probe(1500);
-        pmtud.in_flight = true;
+        pmtud.set_in_flight(true);
 
         pmtud.revalidate_pmtu();
 
@@ -677,15 +772,15 @@ mod tests {
         let mut pmtud = Pmtud::new(1500, 1);
 
         pmtud.set_in_flight(true);
-        assert!(pmtud.in_flight);
+        assert_eq!(pmtud.flight, ProbeFlight::Pending);
 
         pmtud.failed_probe(1500);
-        assert!(!pmtud.in_flight);
+        assert_eq!(pmtud.flight, ProbeFlight::Idle);
 
         pmtud.set_in_flight(true);
 
         pmtud.successful_probe(1500);
-        assert!(!pmtud.in_flight);
+        assert_eq!(pmtud.flight, ProbeFlight::Idle);
     }
 
     #[test]

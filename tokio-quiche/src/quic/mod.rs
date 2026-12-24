@@ -333,6 +333,10 @@ where
     #[cfg(not(feature = "custom-client-dcid"))]
     log::info!("created unestablished quiche::Connection"; "scid" => ?scid);
 
+    if let Some(hook) = &params.hooks.connection_hook {
+        hook.on_connection_created(&mut quiche_conn, None)?;
+    }
+
     if let Some(session) = &params.session {
         quiche_conn.set_session(session).map_err(|error| {
             log::error!("application provided an invalid session"; "error"=>?error);

@@ -177,6 +177,10 @@ where
         }
         .into_io()?;
 
+        if let Some(hook) = &self.config.connection_hook {
+            hook.on_connection_created(&mut conn, profile_index)?;
+        }
+
         let profile_snapshot = profile.snapshot();
 
         if let Some(qlog_dir) = &profile_snapshot.qlog_dir {

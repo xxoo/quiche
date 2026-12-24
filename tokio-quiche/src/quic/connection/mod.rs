@@ -506,7 +506,7 @@ where
         self.params.writer_cfg.fixed_peer_ip
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn pending_cid(&self) -> Option<&ConnectionId<'static>> {
         self.params.writer_cfg.pending_cid.as_ref()
     }

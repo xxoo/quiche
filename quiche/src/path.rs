@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use std::time::Duration;
 use std::time::Instant;
@@ -38,6 +39,7 @@ use slab::Slab;
 
 use crate::Config;
 use crate::Error;
+use crate::ExternalSendController;
 use crate::Result;
 use crate::StartupExit;
 
@@ -532,6 +534,40 @@ impl Path {
         self.received_challenges.pop_front()
     }
 
+    pub(crate) fn set_send_controller(
+        &mut self, controller: Option<Arc<dyn ExternalSendController>>,
+    ) -> Result<()> {
+        let recovery::Recovery::GCongestion(sender) = &mut self.recovery else {
+            return Err(Error::InvalidState);
+        };
+        if let (None, Some(pmtud)) = (&controller, &mut self.pmtud) {
+            pmtud.require_probe();
+        }
+        sender.set_send_controller(controller);
+        Ok(())
+    }
+
+    /// Both time thresholds and ACKs can declare packets lost. The loss
+    /// vector belongs to this recovery event only when it reported a loss.
+    pub(crate) fn on_pmtu_feedback(
+        &mut self, lost_packets: usize, lost_bytes: usize, acked_packets: usize,
+        acked_bytes: usize,
+    ) {
+        let Some(pmtud) = self.pmtud.as_mut() else {
+            return;
+        };
+        if lost_packets != 0 {
+            let largest = match &self.recovery {
+                recovery::Recovery::GCongestion(r) => r.external_lost_size(),
+                _ => None,
+            };
+            pmtud.confirm_after_loss(lost_packets, lost_bytes, largest);
+        }
+        if acked_packets != 0 {
+            pmtud.observe_delivery(acked_packets, acked_bytes);
+        }
+    }
+
     pub fn on_loss_detection_timeout(
         &mut self, handshake_status: HandshakeStatus, now: Instant,
         is_server: bool, trace_id: &str,
@@ -541,9 +577,7 @@ impl Path {
             now,
             trace_id,
         );
-        if let Some(pmtud) = self.pmtud.as_mut() {
-            pmtud.confirm_after_loss(outcome.lost_packets, outcome.lost_bytes);
-        }
+        self.on_pmtu_feedback(outcome.lost_packets, outcome.lost_bytes, 0, 0);
 
         let mut lost_probe_time = None;
         self.in_flight_challenges.retain(|(_, _, sent_time)| {

@@ -1157,6 +1157,19 @@ pub struct NewConnection {
     server_initial_metadata: Option<ServerInitialMetadata>,
 }
 
+#[cfg(test)]
+struct NoopInitialHandler;
+
+#[cfg(test)]
+impl InitialPacketHandler for NoopInitialHandler {
+    fn handle_initials(
+        &mut self, _incoming: Incoming, _hdr: Header<'static>,
+        _quiche_config: &mut Config,
+    ) -> io::Result<Option<NewConnection>> {
+        Ok(None)
+    }
+}
+
 // TODO: the router module is private so we can't move these to /tests
 // TODO: Rewrite tests to be Windows compatible
 #[cfg(all(test, unix))]
@@ -1920,16 +1933,6 @@ mod tests {
         }
     }
 
-    struct NoopInitialHandler;
-    impl InitialPacketHandler for NoopInitialHandler {
-        fn handle_initials(
-            &mut self, _incoming: Incoming, _hdr: Header<'static>,
-            _quiche_config: &mut Config,
-        ) -> io::Result<Option<NewConnection>> {
-            Ok(None)
-        }
-    }
-
     #[test]
     fn test_poll_packet_always_ready() {
         let tls_cert_settings = TlsCertificatePaths {
@@ -2275,7 +2278,16 @@ mod tests {
                 .start(TestApp::new(None, None));
             let mut connection = incoming.next().await.unwrap().unwrap();
             connection.defer_early_data_handshake().unwrap();
-            connection.start(TestApp::new_stream(stream_tx, None, true));
+            let pending = connection.pending_cid().unwrap().clone();
+            let (_, worker) = connection
+                .handshake(TestApp::new_stream(stream_tx, None, true))
+                .await
+                .unwrap();
+            // A 0-RTT stream can arrive in a separate datagram after
+            // the application has started, still using the Initial DCID.
+            assert!(worker.qconn.is_in_early_data());
+            assert_eq!(worker.params.cfg.pending_cid.as_ref(), Some(&pending));
+            InitialQuicConnection::resume(worker);
         });
 
         let (session_tx, session_rx) = oneshot::channel();

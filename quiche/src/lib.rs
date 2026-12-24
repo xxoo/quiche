@@ -1436,6 +1436,40 @@ enum EarlyDataHandshakeGate {
     Released,
 }
 
+/// Application-supplied pacing and congestion window for the active path.
+///
+/// The controller owns rate limits, including any application-specific
+/// encapsulation. QUIC still handles loss detection, probes and retransmission.
+/// Callbacks run synchronously on the connection's I/O thread. They must be
+/// bounded and must not call back into the connection.
+pub trait ExternalSendController: std::any::Any + Send + Sync {
+    /// Maximum bytes in flight, including reliable traffic.
+    fn congestion_window(&self) -> usize;
+
+    /// Earliest release of the next packet. None allows immediate release.
+    fn release_time(&self) -> Option<Instant>;
+
+    /// Reports an encrypted application packet at the time of packetization.
+    /// The byte count excludes UDP and IP. A DATAGRAM is sent alone with
+    /// respect to other DATAGRAM frames, so it has one fate on the wire.
+    fn on_packet_sent(
+        &self, now: Instant, number: u64, bytes: usize, datagram: bool,
+    );
+
+    /// Reports a validated half-open ACK range, including late and repeated
+    /// ACKs. Intersect with tracked numbers without expanding the range.
+    fn on_ack_range(&self, now: Instant, range: std::ops::Range<u64>);
+
+    /// Reports one application packet declared lost, excluding MTU probes.
+    fn on_loss(&self, now: Instant, number: u64);
+
+    /// Reports a probe timeout in the application packet number space.
+    fn on_probe_timeout(&self, now: Instant);
+
+    /// The active path changed. Discard state from the previous path.
+    fn on_path_change(&self, now: Instant);
+}
+
 /// A QUIC connection.
 pub struct Connection<F = DefaultBufFactory>
 where
@@ -1684,6 +1718,9 @@ where
 
     #[cfg(feature = "qlog")]
     qlog: QlogInfo,
+
+    /// Also kept here across validation failures that leave no active path.
+    send_controller: Option<Arc<dyn ExternalSendController>>,
 
     /// DATAGRAM queues.
     dgram_recv_queue: dgram::DatagramQueue<F>,
@@ -2361,6 +2398,7 @@ impl<F: BufFactory> Connection<F> {
                 config.dgram_send_max_queue_len,
             ),
 
+            send_controller: None,
             emit_dgram: true,
 
             disable_dcid_reuse: config.disable_dcid_reuse,
@@ -4285,6 +4323,13 @@ impl<F: BufFactory> Connection<F> {
 
         let send_path = self.paths.get_mut(send_pid)?;
 
+        // An external clock advances when the packet is accounted below.
+        let scheduled = self
+            .send_controller
+            .as_ref()
+            .filter(|_| send_path.active())
+            .map(|c| c.release_time().unwrap_or(now).max(now));
+
         // Increase the maximum datagram size for a PMTUD probe.
         if let Some(pmtud) = send_path.pmtud.as_mut() {
             if pmtud.should_probe() {
@@ -4373,7 +4418,8 @@ impl<F: BufFactory> Connection<F> {
             from: send_path.local_addr(),
             to: send_path.peer_addr(),
 
-            at: send_path.recovery.get_packet_send_time(now),
+            at: scheduled
+                .unwrap_or_else(|| send_path.recovery.get_packet_send_time(now)),
         };
 
         Ok((done, info))
@@ -5546,6 +5592,9 @@ impl<F: BufFactory> Connection<F> {
                                         self.dgram_sent_count.saturating_add(1);
                                     path.dgram_sent_count =
                                         path.dgram_sent_count.saturating_add(1);
+                                    if self.send_controller.is_some() {
+                                        break;
+                                    }
                                 }
                             },
 
@@ -5896,6 +5945,12 @@ impl<F: BufFactory> Connection<F> {
             path.recovery.maybe_qlog(q, now);
         });
 
+        if let Some(controller) = &self.send_controller {
+            if path.active() && epoch == packet::Epoch::Application {
+                controller.on_packet_sent(now, pn, written, dgram_emitted);
+            }
+        }
+
         // Record sent packet size if we probe the path.
         if let Some(data) = challenge_data {
             path.add_challenge_sent(data, written, now);
@@ -6022,6 +6077,42 @@ impl<F: BufFactory> Connection<F> {
         }
 
         Ok(())
+    }
+
+    /// Hands active-path pacing and window decisions to an external sender.
+    ///
+    /// Requires gcongestion with pacing enabled. Can be installed before
+    /// sending the first flight, including on connections using early data.
+    /// The built-in sender continues sampling delivery and takes over again
+    /// on `None`. Its rate cap does not constrain the external controller.
+    /// While active, each packet contains at most one DATAGRAM frame.
+    pub fn set_external_send_controller(
+        &mut self, controller: Option<Arc<dyn ExternalSendController>>,
+    ) -> Result<()> {
+        Self::bind_send_controller(
+            self.paths.get_active_mut()?,
+            self.recovery_config.pacing,
+            controller.clone(),
+        )?;
+        self.send_controller = controller;
+        Ok(())
+    }
+
+    fn bind_send_controller(
+        path: &mut path::Path, pacing: bool,
+        controller: Option<Arc<dyn ExternalSendController>>,
+    ) -> Result<()> {
+        if !pacing {
+            return Err(Error::InvalidState);
+        }
+        path.set_send_controller(controller)
+    }
+
+    /// Returns the application sender installed on this connection.
+    pub fn external_send_controller(
+        &self,
+    ) -> Option<&dyn ExternalSendController> {
+        self.send_controller.as_deref()
     }
 
     /// Returns the desired send time for the next packet.
@@ -8759,6 +8850,13 @@ impl<F: BufFactory> Connection<F> {
                 if let Ok(path) = self.paths.get_active_mut() {
                     self.recovery_config = ex_data.recovery_config;
                     path.reinit_recovery(&self.recovery_config);
+                    if let Some(controller) = &self.send_controller {
+                        Self::bind_send_controller(
+                            path,
+                            self.recovery_config.pacing,
+                            Some(controller.clone()),
+                        )?;
+                    }
                 }
             }
 
@@ -9094,9 +9192,12 @@ impl<F: BufFactory> Connection<F> {
                         &self.trace_id,
                     )?;
 
-                    if let Some(pmtud) = p.pmtud.as_mut() {
-                        pmtud.confirm_after_loss(lost_packets, lost_bytes);
-                    }
+                    p.on_pmtu_feedback(
+                        lost_packets,
+                        lost_bytes,
+                        acked_packets,
+                        acked_bytes,
+                    );
 
                     let skip_pn = self.pkt_num_manager.skip_pn();
                     let largest_acked =
@@ -9120,6 +9221,14 @@ impl<F: BufFactory> Connection<F> {
                     self.scheduled_ack_eliciting_acked_count += acked;
                     self.scheduled_ack_eliciting_lost_count += lost;
                     self.spurious_lost_count += spurious_losses;
+                }
+
+                if let Some(controller) = &self.send_controller {
+                    if epoch == packet::Epoch::Application {
+                        for range in ranges.iter() {
+                            controller.on_ack_range(now, range);
+                        }
+                    }
                 }
             },
 
@@ -9946,7 +10055,17 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        self.paths.set_active_path(path_id)
+        self.paths.set_active_path(path_id)?;
+
+        if let Some(controller) = &self.send_controller {
+            controller.on_path_change(now);
+            for (pid, path) in self.paths.iter_mut() {
+                path.set_send_controller(
+                    (pid == path_id).then(|| controller.clone()),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Handles potential connection migration.

@@ -521,7 +521,19 @@ where
             .send(ConnectionMapCommand::UnmapCid { cid, owner });
     }
 
+    fn retire_pending_cid(&mut self) {
+        if let Some(cid) = self.cfg.pending_cid.take() {
+            self.unmap_cid(cid);
+        }
+    }
+
     async fn refresh_connection_ids(&mut self, qconn: &mut QuicheConnection) {
+        // The application can start in 0-RTT. Late early-data packets
+        // still use the Initial DCID until the handshake completes.
+        if qconn.is_established() {
+            self.retire_pending_cid();
+        }
+
         // Top up the connection's active CIDs
         self.fill_available_scids(qconn).await;
 
@@ -876,7 +888,11 @@ where
         #[cfg(not(feature = "gcongestion"))]
         let gcongestion_enabled = qconn.gcongestion_enabled().unwrap_or(false);
 
-        let initial_release_decision = if gcongestion_enabled {
+        // CONNECTION_CLOSE bypasses the congestion window in quiche. The
+        // close stage has just one flush, so a future pacer deadline would
+        // silently discard it instead of deferring normal traffic.
+        let closing = qconn.local_error().is_some();
+        let initial_release_decision = if gcongestion_enabled && !closing {
             let initial_release_decision = qconn.get_next_release_time();
 
             if let Some(future_release_time) =
@@ -927,24 +943,20 @@ where
                 break outcome;
             }
 
+            // Never ask quiche to write to an empty tail. The legacy
+            // pacer can additionally restrict the batch to its send quantum.
+            let max_send_size = send_buf.len();
             #[cfg(not(feature = "gcongestion"))]
-            let max_send_size = if !gcongestion_enabled {
-                // Only call qconn.send_quantum when !gcongestion_enabled.
+            let max_send_size = if gcongestion_enabled {
+                max_send_size
+            } else {
                 tune_max_send_size(
                     segment_size,
                     qconn.send_quantum(),
-                    send_buf.len(),
+                    max_send_size,
                 )
-            } else {
-                usize::MAX
             };
 
-            #[cfg(feature = "gcongestion")]
-            let max_send_size = usize::MAX;
-
-            // If segment_size is known, update the maximum of
-            // GSO sender buffer size to the multiple of
-            // segment_size.
             let buffer_is_full = self.write_state.num_pkts ==
                 UDP_MAX_SEGMENT_COUNT ||
                 self.write_state.bytes_written >= max_send_size;
@@ -982,16 +994,12 @@ where
             }
         };
 
-        let tx_time = if gcongestion_enabled {
-            initial_release_decision
-                .filter(|_| self.pacing_enabled(qconn))
-                // Return the time from the release decision if
-                // release_decision.time > now, else None.
-                .and_then(|v| v.time(now))
+        let tx_time = if closing || !self.pacing_enabled(qconn) {
+            None
+        } else if gcongestion_enabled {
+            initial_release_decision.and_then(|v| v.time(now))
         } else {
-            send_info
-                .filter(|_| self.pacing_enabled(qconn))
-                .map(|v| v.at)
+            send_info.map(|v| v.at)
         };
 
         self.write_state.conn_established = qconn.is_established();
@@ -1114,16 +1122,15 @@ where
             },
 
             Err(QuicheError::Done) => {
-                // Flush the current buffer to network. If no other path needs
-                // to be flushed to the network also yield the work loop task.
-                //
-                // Otherwise the write loop will start again and the next path
-                // will be selected.
-                let has_pending_paths =
+                // After a successful write, Done may only mean the next
+                // packet did not fit the GSO segment or remaining buffer.
+                // Flush, then try this path with a fresh buffer. Done on
+                // an empty buffer leaves no selected path to requeue.
+                self.write_state
+                    .pending_paths
+                    .extend(self.write_state.selected_path);
+                self.write_state.has_pending_data =
                     !self.write_state.pending_paths.is_empty();
-
-                // Keep writing if there are paths left to try.
-                self.write_state.has_pending_data = has_pending_paths;
 
                 Ok(0)
             },
@@ -1554,9 +1561,8 @@ where
     fn on_conn_established<App: ApplicationOverQuic>(
         &mut self, qconn: &mut QuicheConnection, driver: &mut App,
     ) -> QuicResult<()> {
-        // Only calculate the QUIC handshake duration and call the driver's
-        // on_conn_established hook if this is the first time
-        // is_established == true.
+        // Notify the driver once when the application can start, including
+        // when early data is available before handshake completion.
         if self.audit_log_stats.transport_handshake_duration_us() == -1 {
             self.handshake_info.set_elapsed();
             let handshake_info = &self.handshake_info;
@@ -1565,10 +1571,6 @@ where
                 .set_transport_handshake_duration(handshake_info.elapsed());
 
             driver.on_conn_established(qconn, handshake_info)?;
-        }
-
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
         }
 
         Ok(())
@@ -1731,9 +1733,7 @@ where
     }
 
     fn close_connection(&mut self, qconn: &mut QuicheConnection) {
-        if let Some(cid) = self.cfg.pending_cid.take() {
-            self.unmap_cid(cid);
-        }
+        self.retire_pending_cid();
         while let Some(retired_cid) = qconn.retired_scid_next() {
             self.unmap_cid(retired_cid);
         }
@@ -2076,6 +2076,43 @@ mod tests {
     }
 
     #[test]
+    fn connection_close_bypasses_future_release() {
+        for pacing_offload in [false, true] {
+            let mut pipe = pacing_test_pipe(true);
+            let release = prime_future_release(&mut pipe);
+            let current_cid = pipe.server.source_id().into_owned();
+            let generated = ConnectionId::from_vec(vec![0x6d; 20]);
+            let (mut worker, _commands) = cid_test_worker(current_cid, generated);
+            worker.cfg.local_addr = Pipe::server_addr();
+            worker.cfg.peer_addr = Pipe::client_addr();
+            worker.cfg.pacing_offload = pacing_offload;
+            let before = pipe.server.stats().dgram_sent;
+            pipe.server.close(true, 42, b"").unwrap();
+            assert!(
+                Instant::now() + pipe.server.max_release_into_future() < release
+            );
+            let mut packet = [0; 1350];
+            let written = worker
+                .gather_data_from_quiche_conn(
+                    &mut pipe.server,
+                    &mut packet,
+                    false,
+                )
+                .unwrap();
+            assert!(written > 0);
+            assert_eq!(worker.write_state.tx_time, None);
+            assert_eq!(pipe.server.stats().dgram_sent, before);
+            pipe.client
+                .recv(&mut packet[..written], quiche::RecvInfo {
+                    from: Pipe::server_addr(),
+                    to: Pipe::client_addr(),
+                })
+                .unwrap();
+            assert_eq!(pipe.client.peer_error().unwrap().error_code, 42);
+        }
+    }
+
+    #[test]
     fn peer_migration_refreshes_cached_release_horizon() {
         for pacing_offload in [false, true] {
             let mut pipe = pacing_test_pipe(true);
@@ -2202,6 +2239,65 @@ mod tests {
     }
 
     #[test]
+    fn gso_short_segment_or_buffer_does_not_strand_a_datagram() {
+        let full = UDP_MAX_GSO_PACKET_SIZE;
+        let mut packet = vec![0; full];
+        for (first, tail) in [
+            (8, None),
+            (GSO_THRESHOLD, None),
+            (GSO_THRESHOLD, Some(0)),
+            (GSO_THRESHOLD, Some(1)),
+        ] {
+            let mut pipe = pacing_test_pipe(false);
+            let current = pipe.server.source_id().into_owned();
+            let generated = ConnectionId::from_vec(vec![0x6e; 20]);
+            let (mut worker, _commands) = cid_test_worker(current, generated);
+            worker.cfg.local_addr = Pipe::server_addr();
+            worker.cfg.peer_addr = Pipe::client_addr();
+            worker.cfg.with_gso = true;
+
+            let lead = vec![1; first];
+            let room = if let Some(tail) = tail {
+                // Measure a real encrypted packet, including its QUIC header.
+                pipe.server.dgram_send(&lead).unwrap();
+                pipe.server.send(&mut packet).unwrap().0 + tail
+            } else {
+                full
+            };
+            let capacity = pipe.server.dgram_max_writable_len().unwrap();
+            pipe.server.dgram_send(&lead).unwrap();
+            pipe.server.dgram_send(&vec![2; capacity]).unwrap();
+
+            // The second DATAGRAM cannot fit in this batch. Drain it
+            // without another read, timeout or application wakeup.
+            for (space, packets, pending) in
+                [(room, 1, 1), (full, 1, 0), (full, 0, 0)]
+            {
+                worker
+                    .gather_data_from_quiche_conn(
+                        &mut pipe.server,
+                        &mut packet[..space],
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(worker.write_state.num_pkts, packets);
+                assert_eq!(pipe.server.dgram_send_queue_len(), pending);
+                if pending != 0 {
+                    assert!(worker.write_state.has_pending_data);
+                    if let Some(tail) = tail {
+                        assert_eq!(
+                            space - worker.write_state.bytes_written,
+                            tail
+                        );
+                    }
+                }
+            }
+            // No progress with a full buffer must allow the worker to sleep.
+            assert!(!worker.write_state.has_pending_data);
+        }
+    }
+
+    #[test]
     fn gso_gather_respects_release_boundaries() {
         for pacing_offload in [false, true] {
             let mut pipe = pacing_test_pipe(true);
@@ -2312,6 +2408,39 @@ mod tests {
         worker.write_state.next_release_time = Some(deadline);
         worker.refresh_gcongestion_release_time(&pipe.server, now);
         assert_eq!(worker.write_state.next_release_time, Some(deadline));
+    }
+
+    #[tokio::test]
+    async fn pending_cid_is_retired_once_at_handshake_completion() {
+        let mut pipe = test_pipe();
+        let current_cid = pipe.server.source_id().into_owned();
+        let pending = pipe.client.destination_id().into_owned();
+        let (mut worker, mut commands) =
+            cid_test_worker(current_cid.clone(), current_cid.clone());
+        worker.cid_generator = None;
+        worker.cfg.pending_cid = Some(pending.clone());
+        assert!(worker
+            .route_cleanup
+            .as_mut()
+            .unwrap()
+            .track(pending.clone()));
+
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(commands.try_recv().is_err());
+
+        pipe.handshake().unwrap();
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ConnectionMapCommand::UnmapCid { cid, owner: Some(_) })
+                if cid == pending
+        ));
+        let cleanup = worker.route_cleanup.as_ref().unwrap();
+        assert!(!cleanup.tracks(&pending));
+        assert!(cleanup.tracks(&current_cid));
+
+        worker.refresh_connection_ids(&mut pipe.server).await;
+        assert!(commands.try_recv().is_err());
     }
 
     #[tokio::test]
